@@ -87,8 +87,8 @@ With the mod's `RainbowSix.exe` and its `r6coop-launcher.json` in the game folde
   that rebinds every action, and the mod's display settings: frame rate, field of view, HUD size, mission resolution,
   full screen or window;
 - missions at any resolution, including your display's own size. The stock game stops at 1024x768;
-- **Play Online**: host or join a room over the internet through a relay (`relay.example.org`, changeable in the
-  launch window), with a short room code and no port forwarding. Mac and Windows players have played co-op through it
+- **Play Online**: host or join a room over the internet through a relay that you or a friend
+  runs (named in the launch window: Multiplayer, Relay; running one: [docs/R6-RELAY.md](docs/R6-RELAY.md)), with a short room code and no port forwarding. Mac and Windows players have played co-op through it
   both ways (see [docs/R6-RELAY.md](docs/R6-RELAY.md)).
 
 Without `r6coop-launcher.json` the launch window has only **Play** and **Quit**, and the settings are in the game's

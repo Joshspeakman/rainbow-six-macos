@@ -274,7 +274,8 @@ static void apply(void)
 const char *r6_launcher_exe;                                      /* main.m: the mod's RainbowSix.exe (--exe) */
 static NSString *const CODE_ALPHABET = @"BCDFGHJKMPQRTVWXY2346789";   /* as r6relay.py: no vowels, no 0/O, 1/I/L or 5/S */
 enum { CODE_LEN = 6 };
-static NSString *const DEFAULT_RELAY = @"relay.example.org:2346", *const LOCAL_PORT = @"2356", *const SAVED = @"R6RelaySaved.";
+/* no relay is built in: the player names theirs (or a friend's) under Multiplayer, Relay, and it is kept */
+static NSString *const DEFAULT_RELAY = @"", *const LOCAL_PORT = @"2356", *const SAVED = @"R6RelaySaved.";
 static NSArray<NSString *> *top_all;                              /* the top rows; top_ids: those shown now */
 static NSString *canon(NSString *c)                               /* a code as typed: any case, dashes and spaces */
 {
@@ -318,7 +319,7 @@ static void add_online_rows(void)
         @{@"id": @"join_code", @"label": @"Room Code", @"type": @"text", @"reg": @"R6RelayJoinCode", @"store": @"sz", @"default": @"", @"textmax": @7,
           @"note": @"In the game: Multiplayer, Manual Join, Join", @"visible_if": @{@"online_mode": @"join"}},
         @{@"id": @"relay_server", @"label": @"Relay", @"type": @"text", @"reg": @"R6RelayServer", @"store": @"sz", @"default": DEFAULT_RELAY, @"textmax": @63,
-          @"note": @"Only change this to use your own relay"}];
+          @"note": @"The relay everyone in the room uses (yours or a friend's): name or name:port"}];
     for (NSDictionary *r in add) if (!rows[r[@"id"]]) { rows[r[@"id"]] = r; [row_order addObject:r[@"id"]]; }
     NSMutableArray *t = [top_ids mutableCopy];
     for (NSString *rid in @[@"online_mode", @"host_code", @"join_code"]) if (![t containsObject:rid]) [t addObject:rid];

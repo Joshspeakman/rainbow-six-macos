@@ -2,7 +2,7 @@
 #   flyctl launch --copy-config --no-deploy      (once: creates the app; the name below must be free on Fly)
 #   flyctl deploy --ha=false                     (exactly one machine: rooms live in its memory)
 #   flyctl ips allocate-v4                       (once: a dedicated IPv4, billed monthly; plain TCP needs one)
-app = "your-relay-name"
+app = "your-relay-name"            # a name of your own: it becomes your-relay-name.fly.dev
 primary_region = "ord"            # the region nearest the players: flyctl platform regions
 
 [build]
