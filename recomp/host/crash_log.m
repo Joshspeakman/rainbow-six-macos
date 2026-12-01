@@ -117,10 +117,10 @@ static NSArray<NSString *> *crashlog_thread(NSArray<NSString *> *threads, BOOL (
 }
 
 /* The system's own summary of a crash on a signal: the exception and the faulting thread's first frames, from the
- * diagnostic report macOS wrote for this program around `when`. Nothing else of that file is used. */
-static NSString *crashlog_system_summary(NSDate *when)
+ * diagnostic report macOS wrote for the program `name` around `when`. Nothing else of that file is used. */
+static NSString *crashlog_system_summary_for(NSString *name, NSDate *when)
 {
-    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/DiagnosticReports"], *name = @(getprogname());
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/DiagnosticReports"];
     NSString *best = nil; NSDate *bestDate = nil;
     for (NSString *f in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]) {
         if (![f.pathExtension isEqualToString:@"ips"] || ![f hasPrefix:[name stringByAppendingString:@"-"]]) continue;
@@ -159,6 +159,7 @@ static NSString *crashlog_system_summary(NSDate *when)
     }
     return lines.count ? [lines componentsJoinedByString:@"\n"] : nil;
 }
+static NSString *crashlog_system_summary(NSDate *when) { return crashlog_system_summary_for(@(getprogname()), when); }   /* this program's */
 
 /* The launcher's choices that matter for a crash, from <data>/launcher.plist. */
 static NSString *crashlog_options(NSString *data)
@@ -171,15 +172,29 @@ static NSString *crashlog_options(NSString *data)
     return p.count ? [p componentsJoinedByString:@", "] : @"(defaults)";
 }
 
+/* The report's head: the game, its build, the Mac and the options, then how it ended. */
+static NSMutableArray<NSString *> *crashlog_head(NSString *build, NSString *options, NSString *ended)
+{
+    return [NSMutableArray arrayWithObjects:CRASHLOG_GAME @": crash report", @"",
+        [@"Game: " stringByAppendingString:CRASHLOG_GAME], [@"Build: " stringByAppendingString:build ?: @"unknown"],
+        [NSString stringWithFormat:@"macOS: %@ (%@)", crashlog_sysctl("kern.osproductversion"), crashlog_sysctl("kern.osversion")],
+        [NSString stringWithFormat:@"Mac: %@ (%@)", crashlog_sysctl("hw.model"), crashlog_sysctl("machdep.cpu.brand_string")],
+        [@"Options: " stringByAppendingString:options ?: @"(defaults)"], @"", [@"Ended: " stringByAppendingString:ended], nil];
+}
+/* The report's end: the last lines of the session log (blank lines left out), the note, everything scrubbed. */
+static NSString *crashlog_finish(NSMutableArray<NSString *> *out, NSArray<NSString *> *log)
+{
+    NSMutableArray *tail = [NSMutableArray array]; for (NSString *l in log) if ([l stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length) [tail addObject:l];
+    if (tail.count) { [out addObject:@""]; [out addObject:@"Session log (last lines):"];
+                      [out addObjectsFromArray:[tail subarrayWithRange:NSMakeRange(tail.count > CRASHLOG_LOG_LINES ? tail.count - CRASHLOG_LOG_LINES : 0, MIN(tail.count, (NSUInteger)CRASHLOG_LOG_LINES))]]; }
+    [out addObjectsFromArray:@[@"", @"Nothing personal is in this report: no name, no files, no game media."]];
+    return crashlog_scrub([out componentsJoinedByString:@"\n"]);
+}
 /* The report's text, from the runtime's full report (`full`, may be nil), the title of the notice and the options. */
 static NSString *crashlog_compose(NSString *full, NSString *title, NSString *options, NSString *system)
 {
     NSArray<NSString *> *lines = [full ?: @"" componentsSeparatedByString:@"\n"];
-    NSMutableArray *out = [NSMutableArray arrayWithObjects:CRASHLOG_GAME @": crash report", @"",
-        [@"Game: " stringByAppendingString:CRASHLOG_GAME], [@"Build: " stringByAppendingString:@(DS_BUILD)],
-        [NSString stringWithFormat:@"macOS: %@ (%@)", crashlog_sysctl("kern.osproductversion"), crashlog_sysctl("kern.osversion")],
-        [NSString stringWithFormat:@"Mac: %@ (%@)", crashlog_sysctl("hw.model"), crashlog_sysctl("machdep.cpu.brand_string")],
-        [@"Options: " stringByAppendingString:options ?: @"(defaults)"], @"", [@"Ended: " stringByAppendingString:title], nil];
+    NSMutableArray *out = crashlog_head(@(DS_BUILD), options, title);
     for (NSString *l in crashlog_section(lines, @"WHAT HAPPENED")) if (l.length) [out addObject:l];
     NSArray *regs = crashlog_section(lines, @"GAME REGISTERS");
     if (regs.count) { [out addObject:@""]; [out addObject:@"Game registers (x86):"]; for (NSString *l in [regs subarrayWithRange:NSMakeRange(0, MIN(regs.count, (NSUInteger)8))]) if (l.length) [out addObject:l]; }
@@ -189,12 +204,7 @@ static NSString *crashlog_compose(NSString *full, NSString *title, NSString *opt
     NSArray *gameMain = crashlog_thread(threads, ^BOOL(NSString *n, NSArray *b) { (void)b; return [n containsString:@"[game main thread]"]; });
     if (failed) { [out addObject:@""]; [out addObject:@"Where it stopped (the thread that failed):"]; [out addObjectsFromArray:failed]; }
     if (gameMain && ![gameMain isEqualToArray:failed ?: @[]]) { [out addObject:@""]; [out addObject:@"The game's main thread:"]; [out addObjectsFromArray:gameMain]; }
-    NSArray *log = crashlog_section(lines, @"LOG");
-    NSMutableArray *tail = [NSMutableArray array]; for (NSString *l in log) if ([l stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length) [tail addObject:l];
-    if (tail.count) { [out addObject:@""]; [out addObject:@"Session log (last lines):"];
-                      [out addObjectsFromArray:[tail subarrayWithRange:NSMakeRange(tail.count > CRASHLOG_LOG_LINES ? tail.count - CRASHLOG_LOG_LINES : 0, MIN(tail.count, (NSUInteger)CRASHLOG_LOG_LINES))]]; }
-    [out addObjectsFromArray:@[@"", @"Nothing personal is in this report: no name, no files, no game media."]];
-    return crashlog_scrub([out componentsJoinedByString:@"\n"]);
+    return crashlog_finish(out, crashlog_section(lines, @"LOG"));
 }
 
 /* Saved in <data>/crash-logs, the newest CRASHLOG_KEPT kept. */

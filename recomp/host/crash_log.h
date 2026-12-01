@@ -3,7 +3,7 @@
  * (a suite's launcher starting a game) overrides it. */
 #ifndef CRASH_LOG_H
 #define CRASH_LOG_H
-#import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 
 #define CRASHLOG_KEY @"crashLog"
 #define CRASHLOG_TOGGLE @"Keep a crash log"
@@ -24,5 +24,16 @@ static inline BOOL crashlog_pref_on(NSDictionary *saved)
     id v = saved[CRASHLOG_KEY];
     if ([v isKindOfClass:NSNumber.class]) return [v boolValue];
     return ![v isKindOfClass:NSString.class] || ![v isEqualToString:@"off"];
+}
+/* A launcher whose settings are tiles: the option asked in a sheet, its wording in full and a checkbox. `done` gets
+ * the choice (also when it didn't change). */
+static inline void crashlog_sheet(NSWindow *window, BOOL on, void (^done)(BOOL on))
+{
+    NSAlert *a = [NSAlert new]; a.messageText = @"Crash Log"; a.informativeText = CRASHLOG_CAPTION;
+    a.showsSuppressionButton = YES; a.suppressionButton.title = CRASHLOG_TOGGLE;
+    a.suppressionButton.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    [a addButtonWithTitle:@"Done"];
+    void (^finish)(NSModalResponse) = ^(NSModalResponse r) { (void)r; done(a.suppressionButton.state == NSControlStateValueOn); };
+    if (window.visible) [a beginSheetModalForWindow:window completionHandler:finish]; else finish([a runModal]);
 }
 #endif
