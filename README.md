@@ -337,6 +337,16 @@ and PySide6 (`pip install PySide6`, or your distribution's package). Otherwise `
 The Mac's Mouse Input row doesn't exist on Linux. To update, run `git pull` and `install.sh` again. To uninstall,
 delete the four paths above.
 
+## Crash log
+
+The launch window's **Crash Log** setting ("Keep a crash log") is on unless you turn it off. When the game stops
+unexpectedly, a short log is saved in the data folder's `crash-logs` folder (the newest 20 are kept) and shown to you,
+with Copy, Show the file and **Send report…**. It holds the game and its build, how it ended, where it stopped, your
+macOS version and Mac model, the display options and the end of the session log. Nothing personal is collected: the
+home folder, account and computer names, drive names and network addresses are removed, and no files or game media are
+included. Nothing is sent on its own: Send report opens a GitHub issue page with the text filled in, which you read and
+submit yourself (it needs a GitHub account). With the setting off, crashes are handled as before.
+
 ## How it works
 
 This is a *static recompilation*: `recomp/tools/analyze.py` finds every function in the 32-bit x86 executable,

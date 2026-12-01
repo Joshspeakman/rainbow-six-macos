@@ -23,6 +23,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <CommonCrypto/CommonDigest.h>
 #include "../runtime/edition.h"
+#include "crash_log.h"
 
 static NSString *const REG_KEY = @"hklm\\software\\red storm entertainment\\tom clancy's rainbow six";
 enum { REG_SZ = 1, REG_DWORD = 4, KMP_N = 257 };
@@ -247,6 +248,13 @@ static void add_mac_rows(void)
         [ids insertObject:rid atIndex:at + 1]; NSMutableDictionary *d = [g[k] mutableCopy]; d[@"rows"] = ids; g[k] = d; placed = YES;
     }
     if (!placed) [rows removeObjectForKey:rid], [row_order removeObject:rid];   /* no Mouse Speed row: no panel for it */
+    /* the crash log (crash_log.h): its own panel, before KEY GUIDE; Play passes it on as CRASH_LOG (apply) */
+    NSString *cid = @"mac_crash_log"; NSArray *cc = crashlog_choices();
+    rows[cid] = @{@"id": cid, @"label": @"Crash Log", @"type": @"choice", @"reg": @"R6MacCrashLog", @"store": @"sz", @"default": @"on", @"note": @"",
+                  @"choices": @[@{@"value": @"on", @"label": cc[0][@"label"], @"note": cc[0][@"note"]}, @{@"value": @"off", @"label": cc[1][@"label"], @"note": cc[1][@"note"]}]};
+    [row_order addObject:cid];
+    NSUInteger at = g.count; if (at && [g.lastObject[@"guide"] boolValue]) at--;
+    [g insertObject:@{@"title": @"CRASH LOG", @"rows": @[cid], @"guide": @NO, @"caption": CRASHLOG_CAPTION} atIndex:at];
     groups = g;
 }
 /* the settings the host reads, as environment (before main.m makes the Metal layer and the game starts): Frame Rate
@@ -265,6 +273,7 @@ static void apply(void)
     else if (fps.intValue > 0) setenv("DSR_FPSCAP", [NSString stringWithFormat:@"%d", fps.intValue].UTF8String, 0);
     if (full) setenv("DS_WINDOW_MODE", [full caseInsensitiveCompare:@"FALSE"] == NSOrderedSame ? "windowed" : "fullscreen", 0);
     if ([value_of_reg(@"R6MacMouseInput") isEqualToString:@"macos"]) setenv("DS_MOUSE", "macos", 0);
+    setenv("CRASH_LOG", [value_of_reg(@"R6MacCrashLog") isEqualToString:@"off"] ? "0" : "1", 1);   /* the crash log (main.m) */
 }
 
 // ---------------------------------------------------------------- Play Online (docs/R6-RELAY.md)
@@ -726,6 +735,7 @@ static int frames_drawn;
         const int nl = 6, shown = 4; double per = 2.6, cyc = per * nl; double tt = fmod(T, cyc); int cur = (int)(tt / per); double in = tt - cur * per;
         NSFont *mono = [NSFont fontWithName:@"Menlo" size:10.5] ?: [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
         CGFloat x0 = 0.37 * W, y0 = 0.785 * H;
+        if (self.open < 0 && groups.count) y0 = MAX(y0, NSMaxY([self groupRect:(NSInteger)groups.count - 1]) + 40);   /* (below the groups' buttons) */
         ktext(@"RADIO LOG", F_LBL(9.5), [TEAL colorWithAlphaComponent:0.55], 2.2, NSMakeRect(x0, y0 - 18, 200, 12), NSTextAlignmentLeft);
         for (int k = 0; k < shown; k++) {
             int idx = cur - (shown - 1) + k; if (idx < 0) continue;
@@ -859,6 +869,10 @@ static int frames_drawn;
         ktext(groups[self.open][@"title"], F_DISP(24), NSColor.whiteColor, 3, NSMakeRect(ROW_X, BANNER + 14, ROW_W, 30), NSTextAlignmentLeft);
         if (self.guide) [self drawGuide];
         else for (NSInteger k = 0; k < (NSInteger)self.items.count; k++) [self drawRow:k];
+        NSString *cap = groups[self.open][@"caption"];
+        if (cap.length && self.items.count) { NSRect last = [self rowRect:(NSInteger)self.items.count - 1];   /* a paragraph under the rows */
+            [cap drawWithRect:NSMakeRect(last.origin.x, NSMaxY(last) + 16, last.size.width, 110) options:NSStringDrawingUsesLineFragmentOrigin
+                   attributes:@{NSFontAttributeName: F_BODY(14), NSForegroundColorAttributeName: TEXT}]; }
     } else {
         for (NSInteger k = 0; k < (NSInteger)top_ids.count; k++) [self drawRow:k];
         for (NSInteger g = 0; g < (NSInteger)groups.count; g++) {
