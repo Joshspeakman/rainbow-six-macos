@@ -44,6 +44,40 @@ int main(void)
         CHECK([text containsString:@"Options: resolution 1920x1080"] && [text containsString:@"macOS: "] && [text containsString:@"Mac: "]);
         CHECK([crashlog_title(@"x", text) isEqualToString:@"Crash: Test Game: The game's code stopped: access violation."]);
 
+        /* a report macOS writes (.ips): Apple's layout, every section; the image UUIDs kept, the home folder not */
+        {
+            NSString *dir = [(getenv("CRASHLOG_TEST_DIR") ? @(getenv("CRASHLOG_TEST_DIR")) : NSTemporaryDirectory()) stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
+            [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *ips = [dir stringByAppendingPathComponent:@"Game-2026-01-01-000000.ips"];
+            NSMutableArray *frames = [NSMutableArray array]; for (int k = 0; k < 30; k++) [frames addObject:@{@"imageOffset": @(4096 + k), @"symbol": k == 2 ? [@"" stringByPaddingToLength:300 withString:@"long_cpp_name" startingAtIndex:0] : [NSString stringWithFormat:@"fn%d", k], @"symbolLocation": @(k), @"imageIndex": @(k % 2)}];
+            NSDictionary *body = @{@"procName": @"Game", @"pid": @4242, @"procPath": [home stringByAppendingPathComponent:@"Games/Game.app/Contents/MacOS/Game"], @"cpuType": @"ARM-64",
+                                   @"parentProc": @"launchd", @"parentPid": @1, @"captureTime": @"2026-01-01 00:00:00.0000 +0000", @"modelCode": @"Mac14,6",
+                                   @"osVersion": @{@"train": @"macOS 27.3", @"build": @"26C5047e"}, @"crashReporterKey": @"SECRET-MACHINE-KEY",
+                                   @"exception": @{@"type": @"EXC_BAD_ACCESS", @"signal": @"SIGSEGV", @"codes": @"0x0000000000000001, 0x0000000000000000", @"subtype": @"KERN_INVALID_ADDRESS at 0x0"},
+                                   @"termination": @{@"namespace": @"SIGNAL", @"code": @11, @"indicator": @"Segmentation fault: 11"}, @"faultingThread": @1,
+                                   @"threads": @[@{@"queue": @"com.apple.main-thread", @"frames": @[frames[0]]},
+                                                 @{@"triggered": @YES, @"frames": frames, @"threadState": @{@"x": @[@{@"value": @1}, @{@"value": @2}, @{@"value": @3}, @{@"value": @4}, @{@"value": @5}],
+                                                     @"fp": @{@"value": @16}, @"lr": @{@"value": @17}, @"sp": @{@"value": @18}, @"pc": @{@"value": @19}, @"cpsr": @{@"value": @20}, @"far": @{@"value": @0}, @"esr": @{@"value": @0x92000006, @"description": @"(Data Abort) byte read"}}}],
+                                   @"usedImages": @[@{@"base": @4294967296, @"size": @65536, @"uuid": @"1b4e28ba-2fa1-11d2-883f-0016d3cca427", @"name": @"Game", @"path": [home stringByAppendingPathComponent:@"Games/Game.app/Contents/MacOS/Game"]},
+                                                    @{@"base": @6442450944, @"size": @4096, @"uuid": @"0e6b2b51-0000-0000-0000-000000000000", @"name": @"libsystem_kernel.dylib", @"path": @"/usr/lib/system/libsystem_kernel.dylib"}]};
+            NSString *json = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:body options:0 error:nil] encoding:NSUTF8StringEncoding];
+            [[@"{\"app_name\":\"Game\"}\n" stringByAppendingString:json] writeToFile:ips atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            NSArray *apple = crashlog_apple_text(ips, @"abc1234");
+            CHECK(apple.count == 2);
+            NSArray *r = crashlog_report(@"abc1234", @"window", @"Test Game stopped unexpectedly.", nil, apple, @[@"last log line"]);
+            NSString *t = r[0], *st = r[1];
+            for (NSString *sec in @[@"Process:", @"Path:", @"Identifier:", @"Version:", @"Code Type:", @"Date/Time:", @"OS Version:", @"Hardware Model:", @"Exception Type:",
+                                    @"Exception Codes:", @"Termination Reason:", @"Triggered by Thread:", @"Thread 1 Crashed::", @"Thread 0::  Dispatch queue: com.apple.main-thread",
+                                    @"Thread 1 crashed with ARM Thread State (64-bit):", @"pc: 0x0000000000000013", @"Binary Images:", @"<1b4e28ba-2fa1-11d2-883f-0016d3cca427>", @"last log line"])
+                if (![t containsString:sec]) { fprintf(stderr, "FAIL: no \"%s\" in the report\n", sec.UTF8String); fails++; }
+            CHECK(![t containsString:@"Crashed:::"] && [t containsString:@"29  libsystem_kernel.dylib"] && ![t containsString:@"SECRET-MACHINE-KEY"] && ![t containsString:home]);
+            CHECK(![t containsString:[@"" stringByPaddingToLength:120 withString:@"long_cpp_name" startingAtIndex:0]]);   /* long symbols cut */
+            CHECK([st containsString:@"Thread 1 Crashed::"] && ![st containsString:@"Binary Images:"] && st.length < t.length);
+            NSURL *lu = crashlog_issue_url(@"Crash: x", st);
+            CHECK(lu.absoluteString.length <= CRASHLOG_URL_MAX && [lu.absoluteString containsString:@"clipboard"]);
+            [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+        }
+
         /* the issue link: GitHub's limit kept, '+' and '&' escaped (a '+' would read as a space) */
         NSMutableString *big = [NSMutableString string]; for (int k = 0; k < 400; k++) [big appendString:@"  f_00401000 + 0x10 & more text here\n"];
         NSURL *u = crashlog_issue_url(@"Crash: a + b", big);
