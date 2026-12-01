@@ -18,6 +18,10 @@
 #import <AppKit/AppKit.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <spawn.h>
+#include <fcntl.h>
+#include <sys/event.h>
+#include <mach-o/dyld.h>
 #include "crash_log.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"   /* (each host uses some of these) */
@@ -71,7 +75,7 @@ static NSString *crashlog_scrub_as(NSString *text, NSString *home, NSString *use
     crashlog_sub(s, @"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", @"(e-mail)", 0);
     crashlog_sub(s, @"(?<![0-9.])(?!(?:127\\.0\\.0\\.1|0\\.0\\.0\\.0)(?![0-9.]))(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?![0-9.])", @"(address)", 0);
     crashlog_sub(s, @"(?<![0-9A-Fa-f\\:])(?:[0-9A-Fa-f]{2}[\\-\\:]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f\\:])", @"(hardware address)", 0);
-    crashlog_sub(s, @"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}", @"(id)", 0);
+    crashlog_sub(s, @"(?<![<0-9A-Fa-f])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}", @"(id)", 0);   /* (a binary image's <uuid> names a build: kept) */
     return s;
 }
 static NSString *crashlog_scrub(NSString *text)
@@ -236,7 +240,7 @@ static NSString *crashlog_escape(NSString *s)
 static NSURL *crashlog_issue_url(NSString *title, NSString *text)
 {
     NSString *base = [NSString stringWithFormat:@"https://github.com/%@/issues/new?labels=crash&title=%@&body=", CRASHLOG_REPO, crashlog_escape(title)];
-    NSString *tail = @"\n```\n\nWhat were you doing when it stopped? (optional)\n";
+    NSString *tail = @"\n```\n\nThe full report is on your clipboard (Send report copied it): paste it here.\n\nWhat were you doing when it stopped? (optional)\n";
     NSString *body = [NSString stringWithFormat:@"```\n%@%@", text, tail];
     for (NSUInteger keep = text.length; base.length + crashlog_escape(body).length > CRASHLOG_URL_MAX && keep > 200; ) {   /* a URL GitHub accepts */
         keep = keep * 4 / 5;
@@ -252,15 +256,155 @@ static NSString *crashlog_title(NSString *ended, NSString *text)
     return crashlog_scrub([NSString stringWithFormat:@"Crash: %@: %@", CRASHLOG_GAME, why]);
 }
 
+
+/* ---- the report macOS writes for Apple (the .ips file), in Apple's own text layout ---- */
+static NSDictionary *crashlog_ips_read(NSString *path, NSDictionary **header)
+{
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    NSRange nl = text ? [text rangeOfString:@"\n"] : NSMakeRange(NSNotFound, 0);
+    if (nl.location == NSNotFound) return nil;
+    if (header) { id h = [NSJSONSerialization JSONObjectWithData:[[text substringToIndex:nl.location] dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+                  *header = [h isKindOfClass:NSDictionary.class] ? h : @{}; }
+    id body = [NSJSONSerialization JSONObjectWithData:[[text substringFromIndex:nl.location] dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    return [body isKindOfClass:NSDictionary.class] ? body : nil;
+}
+/* The newest .ips macOS wrote for the program `name` (and the process `pid`, when not 0) since `since`. */
+static NSString *crashlog_ips_path(NSString *name, pid_t pid, NSDate *since)
+{
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/DiagnosticReports"], *best = nil; NSDate *bestDate = nil;
+    for (NSString *f in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]) {
+        if (![f.pathExtension isEqualToString:@"ips"] || ![f hasPrefix:[name stringByAppendingString:@"-"]]) continue;
+        NSString *path = [dir stringByAppendingPathComponent:f];
+        NSDate *d = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil].fileModificationDate;
+        if (!d || [d timeIntervalSinceDate:since] < -5 || (bestDate && [d compare:bestDate] != NSOrderedDescending)) continue;
+        if (pid && [crashlog_ips_read(path, NULL)[@"pid"] intValue] != pid) continue;
+        best = path; bestDate = d;
+    }
+    return best;
+}
+static NSString *crashlog_num(id n) { return [n isKindOfClass:NSNumber.class] ? [NSString stringWithFormat:@"0x%016llx", [n unsignedLongLongValue]] : @"?"; }
+static NSString *crashlog_str(id s) { return [s isKindOfClass:NSString.class] ? s : [s isKindOfClass:NSNumber.class] ? [s stringValue] : @""; }
+/* The .ips as Apple shows it: the process, the exception, every thread's backtrace, the crashed thread's registers and
+ * the binary images. Returns @[the whole text, its start (up to the crashed thread's backtrace)]. Identifiers of the
+ * machine in the file (the crash reporter key, boot and sleep ids) are left out. */
+static NSArray<NSString *> *crashlog_apple_text(NSString *path, NSString *version)
+{
+    NSDictionary *h = nil, *b = crashlog_ips_read(path, &h);
+    if (!b) return nil;
+    NSMutableArray *L = [NSMutableArray array];
+    void (^kv)(NSString *, NSString *) = ^(NSString *k, NSString *v) { if (v.length) [L addObject:[NSString stringWithFormat:@"%-23s%@", [k stringByAppendingString:@":"].UTF8String, v]]; };
+    NSDictionary *bi = [b[@"bundleInfo"] isKindOfClass:NSDictionary.class] ? b[@"bundleInfo"] : @{};
+    NSDictionary *os = [b[@"osVersion"] isKindOfClass:NSDictionary.class] ? b[@"osVersion"] : @{};
+    kv(@"Process", [NSString stringWithFormat:@"%@ [%@]", crashlog_str(b[@"procName"]), crashlog_str(b[@"pid"])]);
+    kv(@"Path", crashlog_str(b[@"procPath"]));
+    kv(@"Identifier", crashlog_str(bi[@"CFBundleIdentifier"]).length ? crashlog_str(bi[@"CFBundleIdentifier"]) : crashlog_str(b[@"procName"]));
+    kv(@"Version", version.length ? version : crashlog_str(bi[@"CFBundleShortVersionString"]));
+    kv(@"Code Type", [NSString stringWithFormat:@"%@ (%@)", crashlog_str(b[@"cpuType"]), [b[@"translated"] boolValue] ? @"Translated" : @"Native"]);
+    kv(@"Parent Process", [NSString stringWithFormat:@"%@ [%@]", crashlog_str(b[@"parentProc"]), crashlog_str(b[@"parentPid"])]);
+    kv(@"Date/Time", crashlog_str(b[@"captureTime"]));
+    kv(@"Launch Time", crashlog_str(b[@"procLaunch"]));
+    kv(@"OS Version", [NSString stringWithFormat:@"%@ (%@)", crashlog_str(os[@"train"]), crashlog_str(os[@"build"])]);
+    kv(@"Hardware Model", crashlog_str(b[@"modelCode"]));
+    [L addObject:@""];
+    NSDictionary *ex = [b[@"exception"] isKindOfClass:NSDictionary.class] ? b[@"exception"] : @{};
+    kv(@"Exception Type", [NSString stringWithFormat:@"%@ (%@)", crashlog_str(ex[@"type"]), crashlog_str(ex[@"signal"])]);
+    kv(@"Exception Codes", crashlog_str(ex[@"codes"]));
+    kv(@"Exception Subtype", crashlog_str(ex[@"subtype"]));
+    NSDictionary *te = [b[@"termination"] isKindOfClass:NSDictionary.class] ? b[@"termination"] : @{};
+    if (te.count) kv(@"Termination Reason", [NSString stringWithFormat:@"Namespace %@, Code %@ %@", crashlog_str(te[@"namespace"]), crashlog_str(te[@"code"]), crashlog_str(te[@"indicator"])]);
+    if ([b[@"asi"] isKindOfClass:NSDictionary.class])
+        for (NSString *k in b[@"asi"]) for (id m in ([b[@"asi"][k] isKindOfClass:NSArray.class] ? b[@"asi"][k] : @[])) [L addObject:[NSString stringWithFormat:@"Application Specific Information: %@", crashlog_str(m)]];
+    NSArray *images = [b[@"usedImages"] isKindOfClass:NSArray.class] ? b[@"usedImages"] : @[];
+    NSArray *threads = [b[@"threads"] isKindOfClass:NSArray.class] ? b[@"threads"] : @[];
+    NSInteger fault = [b[@"faultingThread"] isKindOfClass:NSNumber.class] ? [b[@"faultingThread"] integerValue] : -1;
+    if (fault < 0) for (NSInteger k = 0; k < (NSInteger)threads.count; k++) if ([threads[k][@"triggered"] boolValue]) { fault = k; break; }
+    [L addObject:@""]; kv(@"Triggered by Thread", [NSString stringWithFormat:@"%ld", (long)fault]); [L addObject:@""];
+    NSUInteger shortEnd = L.count;
+    for (NSInteger t = 0; t < (NSInteger)threads.count; t++) {
+        NSDictionary *th = [threads[t] isKindOfClass:NSDictionary.class] ? threads[t] : @{};
+        NSString *extra = crashlog_str(th[@"queue"]).length ? [@"  Dispatch queue: " stringByAppendingString:crashlog_str(th[@"queue"])] : crashlog_str(th[@"name"]).length ? [@" " stringByAppendingString:crashlog_str(th[@"name"])] : @"";
+        [L addObject:[NSString stringWithFormat:@"Thread %ld%@::%@", (long)t, t == fault ? @" Crashed" : @"", extra]];
+        NSArray *frames = [th[@"frames"] isKindOfClass:NSArray.class] ? th[@"frames"] : @[];
+        for (NSUInteger i = 0; i < frames.count; i++) {
+            NSDictionary *fr = frames[i]; NSInteger ii = [fr[@"imageIndex"] isKindOfClass:NSNumber.class] ? [fr[@"imageIndex"] integerValue] : -1;
+            NSDictionary *im = ii >= 0 && ii < (NSInteger)images.count && [images[ii] isKindOfClass:NSDictionary.class] ? images[ii] : @{};
+            unsigned long long addr = [im[@"base"] unsignedLongLongValue] + [fr[@"imageOffset"] unsignedLongLongValue];
+            NSString *sym = crashlog_str(fr[@"symbol"]);
+            if (sym.length > 96) sym = [[sym substringToIndex:96] stringByAppendingString:@"…"];   /* (C++ names can run to thousands) */
+            NSString *where = sym.length ? [NSString stringWithFormat:@"%@ + %lld", sym, [fr[@"symbolLocation"] longLongValue]]
+                                         : [NSString stringWithFormat:@"0x%llx + %llu", [im[@"base"] unsignedLongLongValue], [fr[@"imageOffset"] unsignedLongLongValue]];
+            [L addObject:[NSString stringWithFormat:@"%-4lu%-30s\t0x%016llx %@", (unsigned long)i, (crashlog_str(im[@"name"]).length ? crashlog_str(im[@"name"]) : @"???").UTF8String, addr, where]];
+        }
+        [L addObject:@""];
+        if (t == fault) shortEnd = L.count;
+    }
+    NSDictionary *ts = fault >= 0 && fault < (NSInteger)threads.count && [threads[fault][@"threadState"] isKindOfClass:NSDictionary.class] ? threads[fault][@"threadState"] : nil;
+    if (ts) {
+        [L addObject:[NSString stringWithFormat:@"Thread %ld crashed with ARM Thread State (64-bit):", (long)fault]];
+        NSArray *x = [ts[@"x"] isKindOfClass:NSArray.class] ? ts[@"x"] : @[]; NSMutableString *row = [NSMutableString string];
+        for (NSUInteger i = 0; i < x.count; i++) {
+            [row appendFormat:@"%6s: %@", [NSString stringWithFormat:@"x%lu", (unsigned long)i].UTF8String, crashlog_num(x[i][@"value"])];
+            if (i % 4 == 3 || i + 1 == x.count) { [L addObject:[@"  " stringByAppendingString:row]]; [row setString:@""]; }
+        }
+        NSMutableString *r2 = [NSMutableString string];
+        for (NSString *k in @[@"fp", @"lr", @"sp", @"pc", @"cpsr"]) if ([ts[k] isKindOfClass:NSDictionary.class]) [r2 appendFormat:@"%6s: %@", k.UTF8String, crashlog_num(ts[k][@"value"])];
+        if (r2.length) [L addObject:[@"  " stringByAppendingString:r2]];
+        NSMutableString *r3 = [NSMutableString string];
+        if ([ts[@"far"] isKindOfClass:NSDictionary.class]) [r3 appendFormat:@"   far: %@", crashlog_num(ts[@"far"][@"value"])];
+        if ([ts[@"esr"] isKindOfClass:NSDictionary.class]) [r3 appendFormat:@"  esr: %@ %@", crashlog_num(ts[@"esr"][@"value"]), crashlog_str(ts[@"esr"][@"description"])];
+        if (r3.length) [L addObject:[@"  " stringByAppendingString:r3]];
+        [L addObject:@""];
+    }
+    [L addObject:@"Binary Images:"];
+    for (NSDictionary *im in images) {
+        if (![im isKindOfClass:NSDictionary.class]) continue;
+        unsigned long long base = [im[@"base"] unsignedLongLongValue], size = [im[@"size"] unsignedLongLongValue];
+        NSString *ver = crashlog_str(im[@"CFBundleShortVersionString"]).length ? crashlog_str(im[@"CFBundleShortVersionString"]) : @"*";
+        [L addObject:[NSString stringWithFormat:@"%18s - %18s %@ (%@) <%@> %@", [NSString stringWithFormat:@"0x%llx", base].UTF8String,
+                      [NSString stringWithFormat:@"0x%llx", base + (size ? size - 1 : 0)].UTF8String, crashlog_str(im[@"name"]).length ? crashlog_str(im[@"name"]) : @"???",
+                      ver, crashlog_str(im[@"uuid"]), crashlog_str(im[@"path"])]];
+    }
+    return @[[L componentsJoinedByString:@"\n"], [[L subarrayWithRange:NSMakeRange(0, MIN(shortEnd, L.count))] componentsJoinedByString:@"\n"]];
+}
+/* The report: our head (the game, build, options, how it ended), the runtime's own account when there is one, the
+ * macOS report in Apple's layout, the end of the session log. Returns @[the whole report, its start for the link]. */
+static NSArray<NSString *> *crashlog_report(NSString *build, NSString *options, NSString *heading, NSString *runtimeFull, NSArray<NSString *> *apple, NSArray<NSString *> *log)
+{
+    NSArray<NSString *> *lines = [runtimeFull ?: @"" componentsSeparatedByString:@"\n"];
+    NSMutableArray *head = crashlog_head(build, options, heading);
+    for (NSString *l in crashlog_section(lines, @"WHAT HAPPENED")) if (l.length) [head addObject:l];
+    NSMutableArray *full = [head mutableCopy];
+    NSArray *regs = crashlog_section(lines, @"GAME REGISTERS");
+    if (regs.count) { [full addObject:@""]; [full addObject:@"Game registers (x86):"]; for (NSString *l in [regs subarrayWithRange:NSMakeRange(0, MIN(regs.count, (NSUInteger)8))]) if (l.length) [full addObject:l]; }
+    NSArray *threads = crashlog_section(lines, @"THREADS");
+    NSArray *failed = crashlog_thread(threads, ^BOOL(NSString *n, NSArray *bl) { (void)n; for (NSString *l in bl) if ([l containsString:@"(this thread wrote the report)"]) return YES; return NO; });
+    NSArray *gameMain = crashlog_thread(threads, ^BOOL(NSString *n, NSArray *bl) { (void)bl; return [n containsString:@"[game main thread]"]; });
+    if (failed) { [full addObject:@""]; [full addObject:@"Where the game stopped (the thread that failed):"]; [full addObjectsFromArray:failed]; }
+    if (gameMain && ![gameMain isEqualToArray:failed ?: @[]]) { [full addObject:@""]; [full addObject:@"The game's main thread:"]; [full addObjectsFromArray:gameMain]; }
+    if (apple) {
+        [full addObjectsFromArray:@[@"", @"---- The report macOS wrote for this crash ----", @"", apple[0]]];
+        [head addObjectsFromArray:@[@"", @"---- The report macOS wrote for this crash (its start) ----", @"", apple[1]]];
+    }
+    NSArray *logLines = log ?: crashlog_section(lines, @"LOG");
+    NSString *whole = crashlog_finish(full, logLines);
+    NSString *start = crashlog_scrub([head componentsJoinedByString:@"\n"]);
+    return @[whole, start];
+}
 /* ---- the window ---- */
 @interface CrashLogPanel : NSObject
-@property NSString *text, *title, *file; @property NSWindow *window;
+@property NSString *text, *start, *title, *file; @property NSWindow *window;
 @end
 @implementation CrashLogPanel
 - (void)copyText:(id)s { (void)s; [NSPasteboard.generalPasteboard clearContents]; [NSPasteboard.generalPasteboard setString:self.text forType:NSPasteboardTypeString]; }
 - (void)showFile:(id)s { (void)s; if (self.file) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:self.file]]]; }
 - (void)close:(id)s { (void)s; [NSApp stopModal]; }
-- (void)send:(id)s { (void)s; NSURL *u = crashlog_issue_url(self.title, self.text); if (u) [NSWorkspace.sharedWorkspace openURL:u]; }
+- (void)send:(id)s
+{
+    (void)s; [self copyText:nil]; NSURL *u = crashlog_issue_url(self.title, self.start ?: self.text); if (!u) return;
+    const char *test = getenv("CRASHLOG_TEST_SEND");                  /* (tests: the link written to that file, not opened) */
+    if (test) [u.absoluteString writeToFile:@(test) atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    else [NSWorkspace.sharedWorkspace openURL:u];
+}
 @end
 
 static NSTextField *crashlog_label(NSString *s, NSFont *f, NSColor *c, NSRect r)
@@ -275,13 +419,13 @@ static NSButton *crashlog_button(NSString *title, CrashLogPanel *p, SEL a, NSRec
 static NSWindow *crashlog_window(CrashLogPanel *p, NSString *heading, NSString *text, NSString *file)
 {
     p.text = text; p.file = file; p.title = crashlog_title(heading, text);
-    CGFloat W = 640, H = 520;
+    CGFloat W = 720, H = 620;
     NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, W, H) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
     w.releasedWhenClosed = NO; w.title = [CRASHLOG_GAME stringByAppendingString:@" crash log"]; p.window = w;
     w.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     NSView *v = w.contentView;
     [v addSubview:crashlog_label(heading, [NSFont boldSystemFontOfSize:17], NSColor.labelColor, NSMakeRect(24, H - 46, W - 48, 24))];
-    [v addSubview:crashlog_label(@"This is the crash log that was saved. It holds the game, the error and your macOS version: nothing personal, no files, no game media.",
+    [v addSubview:crashlog_label(@"This is the crash log that was saved: the game, the error, and the report macOS wrote for this crash, with every thread. Nothing personal is in it: no name, no files, no game media.",
                                  [NSFont systemFontOfSize:12.5], NSColor.secondaryLabelColor, NSMakeRect(24, H - 86, W - 48, 36))];
     NSScrollView *sv = [[NSScrollView alloc] initWithFrame:NSMakeRect(24, 116, W - 48, H - 214)];
     sv.hasVerticalScroller = YES; sv.borderType = NSBezelBorder;
@@ -289,7 +433,7 @@ static NSWindow *crashlog_window(CrashLogPanel *p, NSString *heading, NSString *
     tv.editable = NO; tv.selectable = YES; tv.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
     tv.textContainerInset = NSMakeSize(6, 6); tv.string = text; tv.autoresizingMask = NSViewWidthSizable; sv.documentView = tv;
     [v addSubview:sv];
-    [v addSubview:crashlog_label(@"Send report opens a GitHub page with this text filled in. You read it there and choose whether to submit it; nothing is sent before that.",
+    [v addSubview:crashlog_label(@"Send report copies the whole report to your clipboard and opens a GitHub page with its start filled in: paste the rest there, read it, and choose whether to submit it. Nothing is sent before that.",
                                  [NSFont systemFontOfSize:11], NSColor.secondaryLabelColor, NSMakeRect(24, 64, W - 48, 32))];
     [v addSubview:crashlog_button(@"Copy", p, @selector(copyText:), NSMakeRect(20, 16, 90, 32))];
     if (file) [v addSubview:crashlog_button(@"Show the file", p, @selector(showFile:), NSMakeRect(112, 16, 130, 32))];
@@ -298,15 +442,21 @@ static NSWindow *crashlog_window(CrashLogPanel *p, NSString *heading, NSString *
     [v addSubview:close]; [v addSubview:send];
     return w;
 }
-static void crashlog_present(NSString *heading, NSString *text, NSString *file)
+static void crashlog_present_report(NSString *heading, NSString *text, NSString *start, NSString *file)
 {
     __attribute__((objc_precise_lifetime)) CrashLogPanel *p = [CrashLogPanel new];   /* (the buttons' target, held while the window is up) */
-    NSWindow *w = crashlog_window(p, heading, text, file);
+    NSWindow *w = crashlog_window(p, heading, text, file); p.start = start;
     id obs = [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillCloseNotification object:w queue:nil usingBlock:^(NSNotification *n) { (void)n; [NSApp stopModal]; }];
     [w center]; [NSApp activateIgnoringOtherApps:YES]; [w makeKeyAndOrderFront:nil];
+    if (getenv("CRASHLOG_TEST_PRESS")) {   /* (tests: Send pressed after a moment, then the window closed, so a scripted run never hangs on it) */
+        double at = atof(getenv("CRASHLOG_TEST_PRESS"));
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(at * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [p send:nil]; });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((at + 1) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [NSApp stopModal]; });
+    }
     [NSApp runModalForWindow:w];
     [[NSNotificationCenter defaultCenter] removeObserver:obs]; [w orderOut:nil];
 }
+static void crashlog_present(NSString *heading, NSString *text, NSString *file) { crashlog_present_report(heading, text, nil, file); }
 
 /* The data folder from a report's path (<data>/CrashReports/<file>). */
 static NSString *crashlog_data(NSString *report) { return report.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent; }
@@ -328,23 +478,106 @@ static NSString *crashlog_show(NSString *title, NSString *report)
     if (!full) full = [NSString stringWithContentsOfFile:report encoding:NSISOLatin1StringEncoding error:nil];
     NSDate *when = [NSFileManager.defaultManager attributesOfItemAtPath:report error:nil].fileModificationDate ?: [NSDate date];
     BOOL signal = [full containsString:@"crashed:"] || [full containsString:@"(abort)"];
-    NSString *system = signal && [title hasPrefix:@"Last time"] ? crashlog_system_summary(when) : nil;   /* (written after the program ended) */
-    NSString *text = crashlog_compose(full, heading, crashlog_options(data), system);
+    NSString *ips = signal && [title hasPrefix:@"Last time"] ? crashlog_ips_path(@(getprogname()), 0, [when dateByAddingTimeInterval:-30]) : nil;   /* (written after the program ended) */
+    NSArray *r = crashlog_report(@(DS_BUILD), crashlog_options(data), heading, full, ips ? crashlog_apple_text(ips, @(DS_BUILD)) : nil, nil);
     BOOL hang = [report.lastPathComponent hasPrefix:@"hang-"];
-    NSString *file = crashlog_save(text, data, hang ? @"hang" : @"crash");
+    NSString *file = crashlog_save(r[0], data, hang ? @"hang" : @"crash");
     [report.lastPathComponent writeToFile:[report.stringByDeletingLastPathComponent stringByAppendingPathComponent:@".last-shown"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    crashlog_present(heading, text, file);
+    crashlog_present_report(heading, r[0], r[1], file);
     return file;
+}
+
+
+/* ---- the watcher: the crash log shown when the program crashes ----
+ * The game runs in this process, so a crash takes the window with it. crashlog_watch starts this same program again as a
+ * small process of its own (CRASHLOG_WATCH=<pid> in its environment; the constructor below takes it before main) that
+ * waits for this one to end. If it crashed (the runtime's report of this run, or the report macOS wrote for this pid),
+ * the watcher shows the crash log at once; if it ended normally, the watcher quits unseen. */
+static BOOL crashlog_watching;
+static void crashlog_setenv(NSMutableArray *env, NSString *k, NSString *v) { if (v.length) [env addObject:[NSString stringWithFormat:@"%@=%@", k, v]]; }
+static BOOL crashlog_watch(NSString *data, NSString *log, NSString *build, NSString *options)
+{
+    if (crashlog_watching || getenv("CRASHLOG_NO_WATCH")) return crashlog_watching;
+    char exe[PATH_MAX]; uint32_t n = sizeof exe; if (_NSGetExecutablePath(exe, &n)) return NO;
+    extern char **environ; NSMutableArray *env = [NSMutableArray array];
+    for (char **e = environ; *e; e++) if (strncmp(*e, "CRASHLOG_WATCH", 14)) [env addObject:@(*e)];
+    crashlog_setenv(env, @"CRASHLOG_WATCH", [NSString stringWithFormat:@"%d", getpid()]);
+    crashlog_setenv(env, @"CRASHLOG_WATCH_START", [NSString stringWithFormat:@"%.0f", NSDate.date.timeIntervalSince1970]);
+    crashlog_setenv(env, @"CRASHLOG_WATCH_NAME", @(getprogname()));
+    crashlog_setenv(env, @"CRASHLOG_WATCH_DATA", data); crashlog_setenv(env, @"CRASHLOG_WATCH_LOG", log);
+    crashlog_setenv(env, @"CRASHLOG_WATCH_BUILD", build); crashlog_setenv(env, @"CRASHLOG_WATCH_OPTIONS", options);
+    char **envp = calloc(env.count + 1, sizeof *envp); for (NSUInteger k = 0; k < env.count; k++) envp[k] = strdup([env[k] UTF8String]);
+    posix_spawnattr_t at; posix_spawnattr_init(&at);
+    short flags = POSIX_SPAWN_CLOEXEC_DEFAULT;                        /* (none of this process's files: a lock it holds dies with it) */
+#ifdef POSIX_SPAWN_SETSID
+    flags |= POSIX_SPAWN_SETSID;
+#endif
+    posix_spawnattr_setflags(&at, flags);
+    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+    for (int fd = 0; fd < 3; fd++) posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
+    char *argv[] = {exe, NULL}; pid_t w = 0;
+    crashlog_watching = posix_spawn(&w, exe, &fa, &at, argv, envp) == 0;
+    posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&at);
+    for (NSUInteger k = 0; k < env.count; k++) free(envp[k]); free(envp);
+    return crashlog_watching;
+}
+/* In the watcher: the process ended; its crash, if it crashed. */
+static void crashlog_watch_report(pid_t pid, NSString *name, NSDate *since, NSString *data, NSString *log, NSString *build, NSString *options)
+{
+    NSString *dir = [data stringByAppendingPathComponent:@"CrashReports"], *marker = [dir stringByAppendingPathComponent:@".last-shown"], *runtime = nil;
+    NSString *seen = [NSString stringWithContentsOfFile:marker encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    for (NSString *f in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]) {   /* the runtime's report of this run */
+        if (!([f hasPrefix:@"crash-"] || ([f hasPrefix:@"hang-"] && ![f hasPrefix:@"hang-recovered-"])) || [f isEqualToString:seen]) continue;
+        NSDate *d = [NSFileManager.defaultManager attributesOfItemAtPath:[dir stringByAppendingPathComponent:f] error:nil].fileModificationDate;
+        if (d && [d timeIntervalSinceDate:since] >= -1 && (!runtime || [f compare:runtime.lastPathComponent] == NSOrderedDescending)) runtime = [dir stringByAppendingPathComponent:f];
+    }
+    NSString *full = runtime ? ([NSString stringWithContentsOfFile:runtime encoding:NSUTF8StringEncoding error:nil] ?: [NSString stringWithContentsOfFile:runtime encoding:NSISOLatin1StringEncoding error:nil]) : nil;
+    BOOL signal = !runtime || [full containsString:@"crashed:"] || [full containsString:@"(abort)"];
+    NSString *ips = nil;                                              /* macOS writes its report a moment after the end */
+    for (int k = 0, tries = signal ? 40 : 6; k < tries && !(ips = crashlog_ips_path(name, pid, since)); k++) usleep(500000);
+    if (!ips && !runtime) return;                                     /* ended normally */
+    BOOL hang = [runtime.lastPathComponent hasPrefix:@"hang-"];
+    NSString *heading = [NSString stringWithFormat:@"%@ %@", CRASHLOG_GAME, hang && !ips ? @"stopped responding." : @"stopped unexpectedly."];
+    NSArray<NSString *> *logLines = log.length ? [([NSString stringWithContentsOfFile:log encoding:NSUTF8StringEncoding error:nil] ?: @"") componentsSeparatedByString:@"\n"] : nil;
+    NSArray *r = crashlog_report(build.length ? build : @(DS_BUILD), options, heading, full, ips ? crashlog_apple_text(ips, build) : nil, logLines);
+    NSString *file = crashlog_save(r[0], data, hang && !ips ? @"hang" : @"crash");
+    if (runtime) [runtime.lastPathComponent writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:[data stringByAppendingPathComponent:@"crash-logs/.session"] error:nil];
+    if (getenv("CRASHLOG_WATCH_NO_WINDOW")) { printf("%s\n", file.UTF8String); return; }   /* (tests: the report only) */
+    [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    crashlog_present_report(heading, r[0], r[1], file);
+}
+__attribute__((constructor)) static void crashlog_watch_main(void)
+{
+    const char *w = getenv("CRASHLOG_WATCH"); if (!w || !*w) return;
+    @autoreleasepool {
+        pid_t pid = (pid_t)atoi(w);
+        NSString *(^env)(const char *) = ^NSString *(const char *k) { const char *v = getenv(k); return v ? @(v) : nil; };
+        NSDate *since = [NSDate dateWithTimeIntervalSince1970:env("CRASHLOG_WATCH_START").doubleValue];
+        NSString *name = env("CRASHLOG_WATCH_NAME"), *data = env("CRASHLOG_WATCH_DATA"), *log = env("CRASHLOG_WATCH_LOG"), *build = env("CRASHLOG_WATCH_BUILD"), *options = env("CRASHLOG_WATCH_OPTIONS");
+        const char *keys[] = {"CRASHLOG_WATCH", "CRASHLOG_WATCH_START", "CRASHLOG_WATCH_NAME", "CRASHLOG_WATCH_DATA", "CRASHLOG_WATCH_LOG", "CRASHLOG_WATCH_BUILD", "CRASHLOG_WATCH_OPTIONS"};
+        for (unsigned k = 0; k < sizeof keys / sizeof *keys; k++) unsetenv(keys[k]);
+        int kq = kqueue(); struct kevent ev; EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+        if (kq >= 0 && kevent(kq, &ev, 1, NULL, 0, NULL) == 0) kevent(kq, NULL, 0, &ev, 1, NULL);   /* (already gone: on at once) */
+        else while (kill(pid, 0) == 0) usleep(500000);
+        if (data.length && name.length) crashlog_watch_report(pid, name, since, data, log, build, options);
+    }
+    _exit(0);
 }
 
 #ifndef CRASHLOG_NO_HOST
 static char crashlog_dir[1024];                                          /* the data folder (crashlog_init, beside w32_crash_init) */
-static void crashlog_init(const char *data) { snprintf(crashlog_dir, sizeof crashlog_dir, "%s", data ? data : ""); }
+static void crashlog_init(const char *data)
+{
+    snprintf(crashlog_dir, sizeof crashlog_dir, "%s", data ? data : "");
+    if (data && crashlog_enabled(@(data)) && !(getenv("DS_TEST") && atoi(getenv("DS_TEST")))) crashlog_watch(@(data), nil, @(DS_BUILD), crashlog_options(@(data)));
+}
 /* The notice for a report: the crash log when the option is on, the notice from before it otherwise. */
 static void show_report_alert(NSString *title, NSString *path)
 {
-    if (crashlog_enabled(crashlog_data(path))) crashlog_show(title, path);
-    else show_report_alert_plain(title, path);
+    if (!crashlog_enabled(crashlog_data(path))) show_report_alert_plain(title, path);
+    else if (crashlog_watching && ![title hasPrefix:@"Last time"]) return;   /* this run's crash: the watcher shows it once the game has ended */
+    else crashlog_show(title, path);
 }
 /* The game ended with a Windows exception code (0xC0000005...) or a fault without a runtime report of its own this
  * session: one is written now, so the crash log has something to show. Ordinary exit codes are left alone (games quit
