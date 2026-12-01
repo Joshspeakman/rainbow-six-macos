@@ -1263,6 +1263,23 @@ static BOOL save_all(NSString *data, NSString *kmpName, NSString **why)
  * key (DS_LAUNCHER_KEY=<Mac key code> then presses one), DS_LAUNCHER_ROWS=1 prints every row's choices; DS_LAUNCHER_APPLY=1 then writes the files as Play would (without starting the game).
  * DS_LAUNCHER_PLAY_WINDOW=1 opens the window, presses Play through it (the lobby's or Edgegap's relay sheet included),
  * prints the relay settings Play would start the game with, and exits. */
+/* Cut, Copy, Paste and Select All in the launcher's text boxes (a server's address, a token): Cocoa gives a text field
+ * those keys only through an Edit menu, and the app has none until the game sets its own */
+static void launcher_edit_menu(NSString *app)
+{
+    NSMenu *bar = [NSMenu new];
+    NSMenuItem *ai = [NSMenuItem new]; NSMenu *am = [NSMenu new]; ai.submenu = am; [bar addItem:ai];
+    [am addItemWithTitle:[@"Quit " stringByAppendingString:app] action:@selector(terminate:) keyEquivalent:@"q"];
+    NSMenuItem *ei = [NSMenuItem new]; NSMenu *em = [[NSMenu alloc] initWithTitle:@"Edit"]; ei.submenu = em; [bar addItem:ei];
+    [em addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    [em addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"Z"];
+    [em addItem:NSMenuItem.separatorItem];
+    [em addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [em addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [em addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [em addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    NSApp.mainMenu = bar;
+}
 int ds_launcher_run(const char *game_dir, const char *data_dir)
 {
     NSString *game = @(game_dir), *data = getenv("DS_LAUNCHER_HOME") ? @(getenv("DS_LAUNCHER_HOME")) : @(data_dir);
@@ -1433,6 +1450,7 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
         return 0;
     }
 
+    launcher_edit_menu(@"Rainbow Six");
     NSWindow *w = [[NSWindow alloc] initWithContentRect:v.frame styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView
                                                 backing:NSBackingStoreBuffered defer:NO];
     w.releasedWhenClosed = NO;   /* ARC owns it: AppKit's default would release it again when the close button closes it (a crash on exit) */

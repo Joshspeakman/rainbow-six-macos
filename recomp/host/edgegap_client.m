@@ -204,7 +204,7 @@ static NSDictionary *eg_lobby_session(NSString *url, NSString *pass, NSString *g
     if (st && st != 401 && st != 429 && err) *err = eg_message(body, [NSString stringWithFormat:@"The lobby didn't answer (HTTP %ld).", (long)st]);
     return nil;
 }
-static BOOL eg_lobby_set_code(NSString *url, NSString *pass, NSString *game, NSString *code)
+__attribute__((unused)) static BOOL eg_lobby_set_code(NSString *url, NSString *pass, NSString *game, NSString *code)
 {
     id body; NSString *e = nil;
     return eg_lobby_call(url, pass, @"PUT", [NSString stringWithFormat:@"/v1/sessions/%@/code", eg_q(game)], @{@"code": code ?: @""}, &body, &e) == 200;
