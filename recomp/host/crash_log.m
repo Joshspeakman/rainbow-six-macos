@@ -19,6 +19,8 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include "crash_log.h"
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"   /* (each host uses some of these) */
 
 #ifndef CRASHLOG_GAME
 #error "define CRASHLOG_GAME before including crash_log.m"
@@ -109,7 +111,7 @@ static NSArray<NSString *> *crashlog_thread(NSArray<NSString *> *threads, BOOL (
             if ([l hasPrefix:@"    last Windows calls"]) break;
             BOOL frame = [l hasPrefix:@"      "];
             if (frame && frames++ >= CRASHLOG_FRAMES) continue;
-            [out addObject:l];
+            [out addObject:l.length > 160 ? [[l substringToIndex:160] stringByAppendingString:@"…"] : l];
         }
         return out;
     }
@@ -154,6 +156,7 @@ static NSString *crashlog_system_summary_for(NSString *name, NSDate *when)
             NSDictionary *fr = frames[i]; NSInteger ii = [fr[@"imageIndex"] isKindOfClass:NSNumber.class] ? [fr[@"imageIndex"] integerValue] : -1;
             NSString *image = ii >= 0 && ii < (NSInteger)images.count && [images[ii][@"name"] isKindOfClass:NSString.class] ? images[ii][@"name"] : @"?";
             NSString *sym = [fr[@"symbol"] isKindOfClass:NSString.class] ? fr[@"symbol"] : [NSString stringWithFormat:@"0x%llx", [fr[@"imageOffset"] unsignedLongLongValue]];
+            if (sym.length > 96) sym = [[sym substringToIndex:96] stringByAppendingString:@"…"];   /* (C++ names can run to thousands) */
             [lines addObject:[NSString stringWithFormat:@"  %lu  %@  %@ + %lld", (unsigned long)i, image, sym, [fr[@"symbolLocation"] longLongValue]]];
         }
     }
@@ -175,7 +178,7 @@ static NSString *crashlog_options(NSString *data)
 /* The report's head: the game, its build, the Mac and the options, then how it ended. */
 static NSMutableArray<NSString *> *crashlog_head(NSString *build, NSString *options, NSString *ended)
 {
-    return [NSMutableArray arrayWithObjects:CRASHLOG_GAME @": crash report", @"",
+    return [NSMutableArray arrayWithObjects:[CRASHLOG_GAME stringByAppendingString:@": crash report"], @"",
         [@"Game: " stringByAppendingString:CRASHLOG_GAME], [@"Build: " stringByAppendingString:build ?: @"unknown"],
         [NSString stringWithFormat:@"macOS: %@ (%@)", crashlog_sysctl("kern.osproductversion"), crashlog_sysctl("kern.osversion")],
         [NSString stringWithFormat:@"Mac: %@ (%@)", crashlog_sysctl("hw.model"), crashlog_sysctl("machdep.cpu.brand_string")],
@@ -357,3 +360,4 @@ static const char *crashlog_unreported(const char *msg)
     return w32_crash_report("crash", why, 0, 0);
 }
 #endif
+#pragma clang diagnostic pop
