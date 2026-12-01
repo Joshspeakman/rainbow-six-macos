@@ -159,6 +159,19 @@ static BOOL number(NSString *s, double *out)   /* float() of the Linux launcher:
     if (e == c || *e) return NO;
     *out = v; return YES;
 }
+/* Edgegap and the lobby (the ONLINE card): the client, and what the rows below need of it */
+#include "edgegap_client.m"
+#import <objc/runtime.h>
+@interface EGBlockTarget : NSObject                               /* a button's action as a block (the relay sheet's Cancel) */
+- (instancetype)initWithBlock:(void (^)(void))b;
+- (void)fire;
+@end
+@implementation EGBlockTarget { void (^_b)(void); }
+- (instancetype)initWithBlock:(void (^)(void))b { if ((self = [super init])) _b = [b copy]; return self; }
+- (void)fire { if (_b) _b(); }
+@end
+static NSDictionary *relay_running;                               /* a relay this launcher started on the player's account */
+static BOOL row_secret(NSString *rid) { return [rows[rid][@"secret"] boolValue]; }   /* the passphrase and token: shown as dots */
 static NSArray<NSDictionary *> *choices(NSString *rid) { return arr(rows[rid][@"choices"]); }
 static NSInteger choice_index(NSString *rid)
 {
@@ -178,7 +191,11 @@ static NSInteger choice_index(NSString *rid)
 static void row_label(NSString *rid, NSString **val, NSString **note)
 {
     NSDictionary *r = rows[rid]; *note = str(r[@"note"]) ?: @"";
-    if ([str(r[@"type"]) isEqualToString:@"text"]) { *val = values[rid].length ? values[rid] : @"(none)"; return; }
+    if ([str(r[@"type"]) isEqualToString:@"text"]) { *val = values[rid].length ? (row_secret(rid) ? eg_masked(values[rid]) : values[rid]) : @"(none)"; return; }
+    if ([str(r[@"type"]) isEqualToString:@"action"]) {             /* the running relay: stop it */
+        *val = @"Stop It"; *note = [NSString stringWithFormat:@"Running %@ %@", [relay_running[@"location"] length] ? @"in" : @"at",
+                                    [relay_running[@"location"] length] ? relay_running[@"location"] : relay_running[@"address"] ?: @""]; return;
+    }
     NSInteger i = choice_index(rid);
     if (i < 0) { *val = values[rid] ?: @""; return; }
     NSDictionary *c = dict(choices(rid)[i]);
@@ -304,11 +321,36 @@ static NSString *new_code(void)
     for (int k = 0; k < CODE_LEN; k++) [c appendString:[CODE_ALPHABET substringWithRange:NSMakeRange(arc4random_uniform((uint32_t)CODE_ALPHABET.length), 1)]];
     return c;
 }
-static BOOL row_visible(NSString *rid)                            /* "visible_if": {row: value}, all of them */
+/* Where the relay comes from (the ONLINE card, "Relay From"): an address typed under Relay (Fly.io, or any relay), a
+ * running Edgegap relay's address and port, a lobby that starts relays on Edgegap for a group (edgegap-kit's lobby),
+ * or the player's own Edgegap account (Host starts a relay on it; quitting offers to stop it). The lobby passphrase and
+ * the token are kept in the player's Application Support folder (readable by them alone), never in the game's
+ * registry.txt, a log or the game's environment. */
+static NSString *const EDGEGAP_GAME = @"rainbow-six";            /* the game's name at a lobby */
+static NSString *relay_resolved, *code_resolved;                  /* Play: the relay the lobby or Edgegap gave, a joiner's code from the lobby */
+static NSString *launcher_data;                                   /* the data folder (registry.txt) */
+static NSString *secrets_path(void)
 {
+    const char *e = getenv("R6_EDGEGAP_SECRETS");
+    if (e && *e) return @(e);
+    NSString *as = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject ?: NSHomeDirectory();
+    return [[as stringByAppendingPathComponent:@"Rainbow Six Launcher"] stringByAppendingPathComponent:@"edgegap.json"];
+}
+static BOOL row_visible(NSString *rid)                            /* "visible_if": {row: value or [values]}, all of them */
+{
+    if ([rid isEqualToString:@"eg_stop"]) return relay_running != nil;
+    if ([rid isEqualToString:@"relay_server"] && [values[@"relay_from"] isEqualToString:@"account"]) return [values[@"online_mode"] isEqualToString:@"join"];   /* joining: the host's relay */
     NSDictionary *w = dict(rows[rid][@"visible_if"]);
-    for (NSString *k in w) if (![values[k] ?: @"" isEqualToString:str(w[k]) ?: @""]) return NO;
+    for (NSString *k in w) {
+        NSArray *any = [w[k] isKindOfClass:NSArray.class] ? w[k] : @[str(w[k]) ?: @""];
+        if (![any containsObject:values[k] ?: @""]) return NO;
+    }
     return YES;
+}
+static NSArray<NSString *> *visible_rows(NSArray<NSString *> *ids)
+{
+    NSMutableArray *t = [NSMutableArray array]; for (NSString *rid in ids) if (row_visible(rid)) [t addObject:rid];
+    return t;
 }
 void refresh_top(void)
 {
@@ -318,6 +360,7 @@ void refresh_top(void)
 }
 static void add_online_rows(void)
 {
+    NSArray *ON = @[@"host", @"join"];
     NSArray<NSDictionary *> *add = @[
         @{@"id": @"online_mode", @"label": @"Play Online", @"type": @"choice", @"reg": @"R6RelayMode", @"store": @"sz", @"default": @"off", @"note": @"",
           @"choices": @[@{@"value": @"off", @"label": @"Off", @"note": @"LAN games and addresses, as set in Multiplayer"},
@@ -327,30 +370,98 @@ static void add_online_rows(void)
           @"note": @"Give it to your friends. In the game: Multiplayer, Create Game", @"visible_if": @{@"online_mode": @"host"}},
         @{@"id": @"join_code", @"label": @"Room Code", @"type": @"text", @"reg": @"R6RelayJoinCode", @"store": @"sz", @"default": @"", @"textmax": @7,
           @"note": @"In the game: Multiplayer, Manual Join, Join", @"visible_if": @{@"online_mode": @"join"}},
-        @{@"id": @"relay_server", @"label": @"Relay", @"type": @"text", @"reg": @"R6RelayServer", @"store": @"sz", @"default": DEFAULT_RELAY, @"textmax": @63,
-          @"note": @"The relay everyone in the room uses (yours or a friend's): name or name:port"}];
+        @{@"id": @"relay_from", @"label": @"Relay From", @"type": @"choice", @"reg": @"R6RelayFrom", @"store": @"sz", @"default": @"fly", @"note": @"", @"visible_if": @{@"online_mode": ON},
+          @"choices": @[@{@"value": @"fly", @"label": @"Fly.io", @"note": @"A relay's address, below: on Fly.io, or anywhere"},
+                        @{@"value": @"edgegap", @"label": @"Edgegap", @"note": @"A running Edgegap relay: its address and :port, below"},
+                        @{@"value": @"lobby", @"label": @"Edgegap Lobby", @"note": @"Your group's lobby starts the relay. No account needed"},
+                        @{@"value": @"account", @"label": @"Your Edgegap", @"note": @"Hosting starts a relay on your own Edgegap account"}]},
+        @{@"id": @"relay_server", @"label": @"Relay", @"type": @"text", @"reg": @"R6RelayServer", @"store": @"sz", @"default": DEFAULT_RELAY, @"textmax": @120,
+          @"note": @"The relay everyone in the room uses (yours or a friend's): name or name:port", @"visible_if": @{@"online_mode": ON, @"relay_from": @[@"fly", @"edgegap", @"account"]}},
+        @{@"id": @"lobby_url", @"label": @"Lobby Address", @"type": @"text", @"reg": @"R6LobbyAddress", @"store": @"sz", @"default": @"", @"textmax": @120,
+          @"note": @"Your group's lobby, like lobby.example.org", @"visible_if": @{@"online_mode": ON, @"relay_from": @"lobby"}},
+        @{@"id": @"lobby_pass", @"label": @"Passphrase", @"type": @"text", @"secret": @YES, @"default": @"", @"textmax": @64,
+          @"note": @"Your group's words. Stays on this Mac", @"visible_if": @{@"online_mode": ON, @"relay_from": @"lobby"}},
+        @{@"id": @"eg_token", @"label": @"API Token", @"type": @"text", @"secret": @YES, @"default": @"", @"textmax": @160,
+          @"note": @"Edgegap: Settings, Tokens. Stays on this Mac", @"visible_if": @{@"online_mode": ON, @"relay_from": @"account"}},
+        @{@"id": @"eg_app", @"label": @"Edgegap App", @"type": @"text", @"reg": @"R6EdgegapApp", @"store": @"sz", @"default": @"rainbow-six-relay", @"textmax": @64,
+          @"note": @"The app your relay is registered as", @"visible_if": @{@"online_mode": ON, @"relay_from": @"account"}},
+        @{@"id": @"eg_version", @"label": @"App Version", @"type": @"text", @"reg": @"R6EdgegapVersion", @"store": @"sz", @"default": @"v1", @"textmax": @32,
+          @"note": @"The version to start", @"visible_if": @{@"online_mode": ON, @"relay_from": @"account"}},
+        @{@"id": @"eg_stop", @"label": @"Your Relay", @"type": @"action", @"default": @"", @"note": @""}];
     for (NSDictionary *r in add) if (!rows[r[@"id"]]) { rows[r[@"id"]] = r; [row_order addObject:r[@"id"]]; }
+    /* the mod's own list, group, router and firewall rows are forced or unused through the relay: shown with Play Online Off */
+    for (NSString *rid in @[@"online", @"group", @"router", @"firewall"]) if (rows[rid] && !rows[rid][@"visible_if"]) {
+        NSMutableDictionary *r = [rows[rid] mutableCopy]; r[@"visible_if"] = @{@"online_mode": @"off"}; rows[rid] = r;
+    }
     NSMutableArray *t = [top_ids mutableCopy];
     for (NSString *rid in @[@"online_mode", @"host_code", @"join_code"]) if (![t containsObject:rid]) [t addObject:rid];
     top_all = t;
+    /* MULTIPLAYER (or an ONLINE panel before KEY GUIDE, when the spec has no MULTIPLAYER): where the relay comes from
+     * first, then only what that needs */
+    NSArray *online = @[@"relay_from", @"relay_server", @"lobby_url", @"lobby_pass", @"eg_token", @"eg_app", @"eg_version", @"eg_stop"];
     NSMutableArray *g = [groups mutableCopy]; NSInteger mp = -1;
     for (NSUInteger k = 0; k < g.count; k++) if ([g[k][@"rows"] containsObject:@"player_name"]) { mp = (NSInteger)k; break; }
     if (mp < 0) { mp = MAX(0, (NSInteger)g.count - 1); [g insertObject:@{@"title": @"ONLINE", @"rows": @[], @"guide": @NO} atIndex:(NSUInteger)mp]; }   /* before KEY GUIDE */
     NSMutableArray *ids = [g[mp][@"rows"] mutableCopy];
-    if (![ids containsObject:@"relay_server"]) [ids addObject:@"relay_server"];
-    NSMutableDictionary *d = [g[mp] mutableCopy]; d[@"rows"] = ids; g[mp] = d; groups = g;
+    [ids removeObjectsInArray:online];
+    [ids insertObjects:online atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, online.count)]];
+    NSMutableDictionary *d = [g[mp] mutableCopy]; d[@"rows"] = ids; g[mp] = d;
+    groups = g;
+}
+/* a relay this launcher started on the player's own account: "<request id> <address> <location>" in registry.txt */
+static NSDictionary *read_running(void)
+{
+    uint32_t t; NSData *d; if (!reg_get(@"R6EdgegapRunning", &t, &d)) return nil;
+    NSUInteger n = 0; while (n < d.length && ((const uint8_t *)d.bytes)[n]) n++;
+    NSArray *p = [[[NSString alloc] initWithBytes:d.bytes length:n encoding:NSISOLatin1StringEncoding] componentsSeparatedByString:@" "];
+    if (p.count < 2 || ![p[0] length]) return nil;
+    return @{@"request_id": p[0], @"address": p[1], @"location": p.count > 2 ? [[p subarrayWithRange:NSMakeRange(2, p.count - 2)] componentsJoinedByString:@" "] : @""};
+}
+static void save_running(NSDictionary *r)
+{
+    relay_running = r;
+    if (!launcher_data) return;
+    NSString *path = [launcher_data stringByAppendingPathComponent:@"registry.txt"]; NSError *e = nil;
+    reg_load(path);
+    if (r) { NSMutableData *v = [latin1([NSString stringWithFormat:@"%@ %@ %@", r[@"request_id"], r[@"address"], r[@"location"] ?: @""]) mutableCopy]; [v appendBytes:"" length:1]; reg_set(@"R6EdgegapRunning", REG_SZ, v); }
+    else reg_delete(@"R6EdgegapRunning");
+    reg_save(path, &e);
 }
 static void prepare_online(void)                                  /* at start-up: a host's code is made once, then kept */
 {
     if (rows[@"host_code"] && !valid_code(canon(values[@"host_code"]))) values[@"host_code"] = pretty(new_code());
+    NSDictionary *sec = eg_secrets_read(secrets_path());
+    if (rows[@"lobby_pass"]) values[@"lobby_pass"] = sec[@"passphrase"] ?: @"";
+    if (rows[@"eg_token"]) values[@"eg_token"] = sec[@"token"] ?: @"";
+    relay_running = read_running();
+    if (relay_running && [values[@"eg_token"] length] && !getenv("DS_LAUNCHER_SHOT")) {   /* forget it once Edgegap says it has stopped */
+        NSString *rid = relay_running[@"request_id"], *token = values[@"eg_token"];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSString *e = nil; NSDictionary *st = eg_status(token, rid, &e);
+            if (st && [eg_state(st) isEqualToString:@"gone"]) dispatch_async(dispatch_get_main_queue(), ^{ if ([relay_running[@"request_id"] isEqual:rid]) save_running(nil); });
+        });
+    }
     refresh_top();
+}
+static void save_secrets(void)                                    /* the passphrase and token, outside the game's files */
+{
+    NSDictionary *now = eg_secrets_read(secrets_path());
+    NSString *pass = values[@"lobby_pass"] ?: @"", *tok = values[@"eg_token"] ?: @"";
+    if ([now[@"passphrase"] ?: @"" isEqualToString:pass] && [now[@"token"] ?: @"" isEqualToString:tok]) return;
+    eg_secrets_write(secrets_path(), @{@"passphrase": pass, @"token": tok});
 }
 static NSString *online_check(void)                               /* nil, or what is wrong with the room settings */
 {
-    NSString *mode = values[@"online_mode"] ?: @"off";
+    NSString *mode = values[@"online_mode"] ?: @"off", *from = values[@"relay_from"] ?: @"fly";
     if (!rows[@"online_mode"] || [mode isEqualToString:@"off"]) return nil;
-    if (![values[@"relay_server"] ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length) return @"Enter the relay address in Multiplayer (Relay).";
+    BOOL lobby = [from isEqualToString:@"lobby"], own = [from isEqualToString:@"account"] && [mode isEqualToString:@"host"];
+    NSString *relay = [values[@"relay_server"] ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (lobby && (!eg_trim(values[@"lobby_url"]).length || !eg_trim(values[@"lobby_pass"]).length)) return @"Enter your lobby's address and passphrase under Online.";
+    if (own && !eg_trim(values[@"eg_token"]).length) return @"Paste your Edgegap API token under Online.";
+    if (!lobby && !own && !relay.length) return @"Enter the relay address under Online (Relay).";
+    if ([from isEqualToString:@"edgegap"] && ![relay containsString:@":"]) return @"An Edgegap relay's address has its port, like name.pr.edgegap.net:31504.";
     NSString *code = canon(values[[mode isEqualToString:@"host"] ? @"host_code" : @"join_code"]);
+    if ([mode isEqualToString:@"join"] && !code.length && lobby) return nil;        /* the lobby knows the host's room */
     if ([mode isEqualToString:@"join"] && !code.length) return @"Enter the host's room code.";
     if (!valid_code(code)) return [NSString stringWithFormat:@"A room code is %d letters and digits (no vowels, and no 0, 1 or 5), like %@.", CODE_LEN, pretty(@"K7QM4X")];
     return nil;
@@ -393,12 +504,83 @@ static void relay_env(NSString *data)
     for (NSString *n in @[@"R6_RELAY", @"R6_ROOM", @"R6_RELAY_CODE", @"R6_RELAY_NAME", @"R6_RELAY_BUILD", @"R6_RELAY_STATUS", @"R6_RELAY_LOCAL_PORT"]) unsetenv(n.UTF8String);
     NSString *mode = values[@"online_mode"] ?: @"off";
     if (!rows[@"online_mode"] || [mode isEqualToString:@"off"]) return;
-    setenv("R6_RELAY", [values[@"relay_server"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].UTF8String, 1);
+    setenv("R6_RELAY", (relay_resolved ?: [values[@"relay_server"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]).UTF8String, 1);
     setenv("R6_RELAY_BUILD", build_id().UTF8String, 1);
     setenv("R6_RELAY_NAME", ([values[@"player_name"] length] ? values[@"player_name"] : @"player").UTF8String, 1);
     setenv("R6_RELAY_STATUS", [data stringByAppendingPathComponent:@"relay-status.txt"].UTF8String, 1);
+    {   /* the crash log keeps the relay and the lobby out of a report (crash_log.m) */
+        NSMutableArray *priv = [NSMutableArray array];
+        for (NSString *addr in @[@(getenv("R6_RELAY") ?: ""), eg_trim(values[@"relay_server"]), eg_trim(values[@"lobby_url"])]) {
+            if (!addr.length) continue;
+            [priv addObject:addr];
+            NSString *h = [addr containsString:@"://"] ? [NSURL URLWithString:addr].host : [addr componentsSeparatedByString:@":"].firstObject;
+            if (h.length && ![h isEqualToString:@"localhost"] && ![h hasPrefix:@"127."]) [priv addObject:h];
+        }
+        setenv("CRASHLOG_PRIVATE", [priv componentsJoinedByString:@"\n"].UTF8String, 1);
+    }
     if ([mode isEqualToString:@"host"]) { setenv("R6_ROOM", "host", 1); setenv("R6_RELAY_CODE", canon(values[@"host_code"]).UTF8String, 1); }
-    else { setenv("R6_ROOM", canon(values[@"join_code"]).UTF8String, 1); setenv("R6_RELAY_LOCAL_PORT", LOCAL_PORT.UTF8String, 1); }
+    else { setenv("R6_ROOM", canon(canon(values[@"join_code"]).length ? values[@"join_code"] : code_resolved).UTF8String, 1); setenv("R6_RELAY_LOCAL_PORT", LOCAL_PORT.UTF8String, 1); }
+}
+/* Play with the lobby or the player's own account: the relay's address (and, for a joiner with no code typed, the host's
+ * room from the lobby). Blocks (a background queue, or a test); progress(sentence) as it goes. YES, or NO and *err. */
+static BOOL resolve_relay(BOOL (^cancelled)(void), void (^progress)(NSString *), NSString **rid_out, NSString **err)
+{
+    NSString *mode = values[@"online_mode"] ?: @"off", *from = values[@"relay_from"] ?: @"fly";
+    relay_resolved = code_resolved = nil;
+    if ([mode isEqualToString:@"off"]) return YES;
+    NSString *url = eg_trim(values[@"lobby_url"]), *pass = eg_trim(values[@"lobby_pass"]);
+    if ([from isEqualToString:@"lobby"]) {
+        NSDictionary *s;
+        if ([mode isEqualToString:@"host"]) {
+            progress(@"Asking the lobby for a relay");
+            if (!(s = eg_lobby_start(url, pass, EDGEGAP_GAME, canon(values[@"host_code"]), err))) return NO;
+            if (![s[@"status"] isEqual:@"ready"]) progress(@"The lobby is starting a relay near you");
+        } else {
+            progress(@"Asking the lobby where the relay is");
+            if (!(s = eg_lobby_session(url, pass, EDGEGAP_GAME, err))) { if (!*err) *err = @"No relay is running at the lobby yet. The host plays first."; return NO; }
+            if (![s[@"status"] isEqual:@"ready"]) progress(@"The host's relay is still starting");
+        }
+        if (!(s = eg_lobby_wait(url, pass, EDGEGAP_GAME, 600, cancelled, err))) return NO;
+        relay_resolved = s[@"address"]; code_resolved = [s[@"code"] isKindOfClass:NSString.class] ? s[@"code"] : nil;
+        if ([mode isEqualToString:@"join"] && !canon(values[@"join_code"]).length && !valid_code(canon(code_resolved))) {
+            *err = @"The lobby doesn't know the host's room code. Type it under Room Code."; return NO;
+        }
+        return YES;
+    }
+    if ([from isEqualToString:@"account"] && [mode isEqualToString:@"host"]) {
+        NSString *token = eg_trim(values[@"eg_token"]), *app = eg_trim(values[@"eg_app"]), *ver = eg_trim(values[@"eg_version"]);
+        progress(@"Finding your public address");
+        NSString *ip = eg_public_ip(err); if (!ip) return NO;
+        progress(@"Asking Edgegap for a relay near you");
+        NSString *rid = eg_deploy(token, app.length ? app : @"rainbow-six-relay", ver.length ? ver : @"v1", @[ip], @[@"rainbow-six", @"launcher"], err);
+        if (!rid) return NO;
+        if (rid_out) *rid_out = rid;
+        progress(@"Edgegap is starting your relay");
+        NSDictionary *st = eg_wait_ready(token, rid, 600, cancelled, err); if (!st) return NO;
+        NSDictionary *ep = eg_endpoint(st, @"gameport", err); if (!ep) return NO;
+        relay_resolved = ep[@"address"];
+        NSDictionary *run = @{@"request_id": rid, @"address": ep[@"address"], @"location": ep[@"location"] ?: @""};
+        if ([NSThread isMainThread]) save_running(run); else dispatch_sync(dispatch_get_main_queue(), ^{ save_running(run); });
+        return YES;
+    }
+    return YES;
+}
+/* Quitting the launcher, or the game ending, with a relay running on the player's own account: offer to stop it. */
+static void offer_stop_relay(void)
+{
+    if (!relay_running || getenv("DS_LAUNCHER_SHOT") || getenv("DS_LAUNCHER_PLAY") || getenv("DS_TEST")) return;
+    NSString *where = [relay_running[@"location"] length] ? relay_running[@"location"] : relay_running[@"address"];
+    NSAlert *a = [NSAlert new];
+    a.messageText = [NSString stringWithFormat:@"Your Edgegap relay (%@) is still running, and Edgegap bills it while it runs.", where];
+    a.informativeText = @"Stop it now? If friends are still in a room on it, keep it: it stops itself once nobody has been on it for ten minutes.";
+    [a addButtonWithTitle:@"Stop It"]; [a addButtonWithTitle:@"Keep It Running"];
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([a runModal] != NSAlertFirstButtonReturn) return;
+    NSString *e = nil;
+    if (eg_stop(eg_trim(values[@"eg_token"]), relay_running[@"request_id"], &e)) { save_running(nil); return; }
+    NSAlert *f = [NSAlert new]; f.messageText = @"Edgegap didn't stop your relay";
+    f.informativeText = [NSString stringWithFormat:@"%@\n\nStop it in Edgegap's dashboard (deployment %@).", e ?: @"", relay_running[@"request_id"]];
+    [f runModal];
 }
 
 /* reads r6coop-launcher.json: the game folder's, else a copy in the app; NO when there is none (or it can't be read) */
@@ -505,7 +687,7 @@ static void fill(NSRect r, NSColor *c) { [c setFill]; NSRectFill(r); }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
 // ---- model
-- (NSArray<NSString *> *)items { return self.open < 0 ? top_ids : groups[self.open][@"rows"]; }
+- (NSArray<NSString *> *)items { return self.open < 0 ? top_ids : visible_rows(groups[self.open][@"rows"]); }
 - (BOOL)guide { return self.open >= 0 && [groups[self.open][@"guide"] boolValue]; }
 - (NSInteger)perColumn { return ((NSInteger)self.guideBox.size.height - 34) / LINE; }
 - (NSInteger)pages { NSInteger per = self.perColumn * 2; return MAX(1, ((NSInteger)actions.count + per - 1) / per); }
@@ -591,7 +773,8 @@ static void fill(NSRect r, NSColor *c) { [c setFill]; NSRectFill(r); }
     if (![self.editRid isEqualToString:rid]) draw_text(val, F_DISP(tight ? 16 : 19), hot ? NSColor.whiteColor : TEXT, vr, NSTextAlignmentLeft);
     else { [TEAL setStroke]; NSBezierPath *b = [NSBezierPath bezierPathWithRect:NSInsetRect(self.edit.frame, -1.5, -1.5)]; b.lineWidth = 1; [b stroke]; }
     draw_text(note, F_BODY(tight ? 11 : 12.5), NOTE, tight ? NSMakeRect(x + 220, r.origin.y + h * 0.52, vw, h * 0.42) : NSMakeRect(x + 220, top + 23, vw, 16), NSTextAlignmentLeft);
-    if (!text) {
+    if ([str(rows[rid][@"type"]) isEqualToString:@"action"]) ktext(@"STOP", F_LBL(10), hot ? RED : TEAL_DIM, 1.5, NSMakeRect(NSMaxX(r) - 52, r.origin.y, 40, h), NSTextAlignmentRight);
+    else if (!text) {
         NSColor *ac = hot ? TEAL : TEAL_DIM; CGFloat cy = NSMidY(r) + 4;
         tri(NSMakePoint(NSMaxX(r) - 62, cy), 6, NO, ac); tri(NSMakePoint(NSMaxX(r) - 22, cy), 6, YES, ac);
         NSInteger n = (NSInteger)choices(rid).count, sel = choice_index(rid);      /* the choices as lights (a few of them) */
@@ -879,12 +1062,12 @@ static int frames_drawn;
             NSRect r = [self groupRect:g]; BOOL hot = self.focus == (NSInteger)top_ids.count + g || self.hover == HIT_GROUP + g;
             [self plate:r hot:hot];
             NSMutableArray *sum = [NSMutableArray array];
-            for (NSString *rid in groups[g][@"rows"]) { NSString *v, *n; row_label(rid, &v, &n); if (v.length) [sum addObject:v]; }
+            for (NSString *rid in visible_rows(groups[g][@"rows"])) { NSString *v, *n; row_label(rid, &v, &n); if (v.length && !row_secret(rid)) [sum addObject:v]; }
             BOOL guide = [groups[g][@"guide"] boolValue];
             NSString *big = guide ? (@{@"classic": @"Classic Keys", @"modern": @"Modern Keys", @"keyboard": @"Keyboard Only"}[layout_name()] ?: @"Custom Keys") : sum.firstObject ?: @"";
             NSString *small = guide ? @"Every action's keys; rebind any of them" : sum.count > 1 ? [[sum subarrayWithRange:NSMakeRange(1, sum.count - 1)] componentsJoinedByString:@"  ·  "] : @"";
             ktext([groups[g][@"title"] uppercaseString], F_LBL(11.5), hot ? TEAL : [TEAL colorWithAlphaComponent:0.85], 2.4, NSMakeRect(r.origin.x + 16, r.origin.y + 7, r.size.width - 60, 14), NSTextAlignmentLeft);
-            NSInteger nrows = guide ? 0 : (NSInteger)[groups[g][@"rows"] count];
+            NSInteger nrows = guide ? 0 : (NSInteger)visible_rows(groups[g][@"rows"]).count;
             for (NSInteger i = 0; i < MIN(nrows, (NSInteger)8); i++) fill(NSMakeRect(NSMaxX(r) - 16 - (MIN(nrows, 8) - i) * 6, r.origin.y + 10, 4, 4), i == 0 ? (hot ? RED : TEAL) : [TEAL_DIM colorWithAlphaComponent:0.6]);
             draw_text(big, F_DISP(19), hot ? NSColor.whiteColor : TEXT, NSMakeRect(r.origin.x + 16, r.origin.y + 22, r.size.width - 30, 22), NSTextAlignmentLeft);
             draw_text(small, F_BODY(12), NOTE, NSMakeRect(r.origin.x + 16, r.origin.y + 43, r.size.width - 30, 15), NSTextAlignmentLeft);
@@ -899,7 +1082,7 @@ static int frames_drawn;
 - (void)editBegin:(NSInteger)k
 {
     NSString *rid = self.items[k]; NSRect r = [self rowRect:k];
-    NSTextField *e = [NSTextField textFieldWithString:values[rid] ?: @""];
+    NSTextField *e = row_secret(rid) ? [NSSecureTextField textFieldWithString:values[rid] ?: @""] : [NSTextField textFieldWithString:values[rid] ?: @""];
     e.frame = NSMakeRect(r.origin.x + 218, r.origin.y + floor((r.size.height - 24) / 2), r.size.width - 280, 24);
     e.bordered = NO; e.bezeled = NO; e.focusRingType = NSFocusRingTypeNone; e.drawsBackground = YES;
     e.backgroundColor = rgb(12, 34, 38); e.textColor = TEXT; e.font = arial(14.5, @"ArialMT"); e.delegate = self;
@@ -911,7 +1094,8 @@ static int frames_drawn;
 {
     NSTextField *e = self.edit; NSString *rid = self.editRid; if (!e) return;
     self.edit = nil; self.editRid = nil;
-    if (keep) { NSInteger max = [rows[rid][@"textmax"] integerValue] ?: 31; NSString *t = e.stringValue; values[rid] = t.length > (NSUInteger)max ? [t substringToIndex:max] : t; refresh_top(); }
+    if (keep) { NSInteger max = [rows[rid][@"textmax"] integerValue] ?: 31; NSString *t = e.stringValue; if (row_secret(rid)) t = eg_trim(t);
+                values[rid] = t.length > (NSUInteger)max ? [t substringToIndex:max] : t; refresh_top(); if (row_secret(rid)) save_secrets(); }
     [e removeFromSuperview]; [self.window makeFirstResponder:self]; self.needsDisplay = YES;
 }
 - (void)controlTextDidChange:(NSNotification *)n
@@ -1003,7 +1187,9 @@ static int frames_drawn;
 {
     NSArray *it = self.items;
     if (k < (NSInteger)it.count && !self.guide) {
-        if ([str(rows[it[k]][@"type"]) isEqualToString:@"text"]) [self editBegin:k]; else cycle(it[k], 1);
+        if ([str(rows[it[k]][@"type"]) isEqualToString:@"text"]) [self editBegin:k];
+        else if ([str(rows[it[k]][@"type"]) isEqualToString:@"action"]) { offer_stop_relay(); refresh_top(); if (self.focus >= (NSInteger)self.items.count) self.focus = MAX(0, (NSInteger)self.items.count - 1); }
+        else { cycle(it[k], 1); refresh_top(); }
     } else if (self.open < 0 && k >= (NSInteger)top_ids.count && k < (NSInteger)(top_ids.count + groups.count)) {
         self.open = k - (NSInteger)top_ids.count; self.focus = 0; self.bind = -1; self.scroll = 0; self.hover = HIT_NONE;
     }
@@ -1058,6 +1244,7 @@ static BOOL save_all(NSString *data, NSString *kmpName, NSString **why)
         reg_load(regPath);                                   /* again: the file as it is now */
         for (NSString *rid in row_order) write_value(rows[rid], values[rid] ?: @"");
         apply_online_registry();                             /* Play Online: the game options relay play needs, or the player's back */
+        save_secrets();                                      /* the passphrase and token: never in registry.txt */
         if (!reg_save(regPath, &err)) { *why = [NSString stringWithFormat:@"%@: %@", regPath, err.localizedDescription]; return NO; }
         if (layouts.count) {
             NSString *dir = [data stringByAppendingPathComponent:@"game"], *path = find_ci(dir, kmpName) ?: [dir stringByAppendingPathComponent:kmpName];
@@ -1073,7 +1260,9 @@ static BOOL save_all(NSString *data, NSString *kmpName, NSString **why)
 /* Shows the launch window (modal) unless DS_NO_LAUNCHER is set; returns 0 to quit. DS_LAUNCHER_SHOT=<png> renders it
  * to an image instead (development): DS_LAUNCHER_OPEN=<group title> with that group's panel open, DS_LAUNCHER_PICK=<
  * layout> that layout chosen, DS_LAUNCHER_SET="id=value;..." those values, DS_LAUNCHER_BIND=<n> action n waiting for a
- * key (DS_LAUNCHER_KEY=<Mac key code> then presses one), DS_LAUNCHER_ROWS=1 prints every row's choices; DS_LAUNCHER_APPLY=1 then writes the files as Play would (without starting the game). */
+ * key (DS_LAUNCHER_KEY=<Mac key code> then presses one), DS_LAUNCHER_ROWS=1 prints every row's choices; DS_LAUNCHER_APPLY=1 then writes the files as Play would (without starting the game).
+ * DS_LAUNCHER_PLAY_WINDOW=1 opens the window, presses Play through it (the lobby's or Edgegap's relay sheet included),
+ * prints the relay settings Play would start the game with, and exits. */
 int ds_launcher_run(const char *game_dir, const char *data_dir)
 {
     NSString *game = @(game_dir), *data = getenv("DS_LAUNCHER_HOME") ? @(getenv("DS_LAUNCHER_HOME")) : @(data_dir);
@@ -1086,6 +1275,7 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
     add_modes(); if (have_spec) { add_mac_rows(); add_online_rows(); }
     reg_load([data stringByAppendingPathComponent:@"registry.txt"]);
     for (NSString *rid in rows) values[rid] = read_value(rows[rid]);
+    launcher_data = data;
     prepare_online();
     /* the key map now: the data folder's copy (the runtime reads it first), else the game folder's, else Classic */
     NSString *ovd = [data stringByAppendingPathComponent:@"game"];
@@ -1096,6 +1286,8 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
         NSString *bad = online_check(), *why = nil;
         if (bad) { fprintf(stderr, "launcher: %s\n", bad.UTF8String); exit(1); }
         if (!save_all(data, kmp_file, &why)) { fprintf(stderr, "launcher: couldn't save the settings: %s\n", why.UTF8String); exit(1); }
+        NSString *err = nil;
+        if (!resolve_relay(nil, ^(NSString *t) { fprintf(stderr, "launcher: %s\n", t.UTF8String); }, NULL, &err)) { fprintf(stderr, "launcher: %s\n", err.UTF8String); exit(1); }
         relay_env(data); apply(); return 1;
     }
 
@@ -1230,6 +1422,7 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
         if (getenv("DS_LAUNCHER_APPLY")) {          /* development: the files written as Play would */
             NSString *bad = online_check(); if (bad) printf("launcher: %s\n", bad.UTF8String);
             NSString *why = nil; BOOL ok = !bad && save_all(data, kmp_file, &why);
+            if (ok && !resolve_relay(nil, ^(NSString *t) { printf("launcher: %s\n", t.UTF8String); }, NULL, &why)) { ok = NO; printf("launcher: %s\n", why.UTF8String); }
             if (ok) relay_env(data);
             for (NSString *n in @[@"R6_RELAY", @"R6_ROOM", @"R6_RELAY_CODE", @"R6_RELAY_NAME", @"R6_RELAY_BUILD", @"R6_RELAY_STATUS", @"R6_RELAY_LOCAL_PORT"])
                 printf("launcher: %s=%s\n", n.UTF8String, getenv(n.UTF8String) ?: "(unset)");
@@ -1245,7 +1438,8 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
     w.releasedWhenClosed = NO;   /* ARC owns it: AppKit's default would release it again when the close button closes it (a crash on exit) */
     w.titlebarAppearsTransparent = YES; w.titleVisibility = NSWindowTitleHidden; w.movableByWindowBackground = NO; w.title = @"Rainbow Six co-op";
     w.backgroundColor = BG; w.contentView = v; [w center]; [w makeFirstResponder:v];
-    __block int result = 0;
+    __block int result = 0; __weak NSWindow *ww = w;
+    { extern void (*ds_before_exit)(void); ds_before_exit = offer_stop_relay; }   /* main.m: when the game ends */
     v.onPlay = ^{
         NSString *why = nil, *bad = online_check();
         if (bad) {                                    /* Play Online's settings first: nothing is saved or started */
@@ -1256,7 +1450,47 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
             NSAlert *a = [NSAlert new]; a.messageText = @"Couldn't save the settings"; a.informativeText = why ?: @""; [a runModal];
             return;
         }
-        result = 1; [NSApp stopModal];
+        NSString *from = values[@"relay_from"] ?: @"fly", *mode = values[@"online_mode"] ?: @"off";
+        BOOL fetch = ![mode isEqualToString:@"off"] && ([from isEqualToString:@"lobby"] || ([from isEqualToString:@"account"] && [mode isEqualToString:@"host"]));
+        if (!fetch) { relay_resolved = code_resolved = nil; result = 1; [NSApp stopModal]; return; }
+        /* the lobby or Edgegap gets the relay ready: a sheet with what is happening and Cancel */
+        NSPanel *sheet = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 420, 128) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+        NSTextField *label = [NSTextField labelWithString:@"Getting a relay ready"]; label.frame = NSMakeRect(64, 76, 340, 34); label.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        NSTextField *sub = [NSTextField labelWithString:@"It can take a minute."]; sub.frame = NSMakeRect(64, 56, 340, 20); sub.textColor = NSColor.secondaryLabelColor;
+        NSProgressIndicator *spin = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(22, 82, 28, 28)]; spin.style = NSProgressIndicatorStyleSpinning; [spin startAnimation:nil];
+        NSButton *cancel = [NSButton buttonWithTitle:@"Cancel" target:nil action:nil]; cancel.frame = NSMakeRect(310, 12, 96, 32); cancel.keyEquivalent = @"\033";
+        for (NSView *x in @[label, sub, spin, cancel]) [sheet.contentView addSubview:x];
+        __block BOOL stopped = NO; __block NSString *started = nil; NSWindow *w = ww;
+        EGBlockTarget *tgt = [[EGBlockTarget alloc] initWithBlock:^{ stopped = YES; [ww endSheet:sheet]; }];
+        cancel.target = tgt; cancel.action = @selector(fire);
+        objc_setAssociatedObject(cancel, "eg_target", tgt, OBJC_ASSOCIATION_RETAIN);
+        [w beginSheet:sheet completionHandler:nil];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString *err = nil, *rid = nil;
+            BOOL ok = resolve_relay(^BOOL { return stopped; }, ^(NSString *t) { dispatch_async(dispatch_get_main_queue(), ^{ label.stringValue = t; }); }, &rid, &err);
+            started = rid;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (stopped) {                        /* cancelled: a relay asked for on the player's account was never used */
+                    if (started && ![relay_running[@"request_id"] isEqual:started]) { NSString *tok = eg_trim(values[@"eg_token"]), *r = started;
+                        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ NSString *e2 = nil; eg_stop(tok, r, &e2); }); }
+                    else if (started) { NSString *tok = eg_trim(values[@"eg_token"]), *r = started; save_running(nil);
+                        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ NSString *e2 = nil; eg_stop(tok, r, &e2); }); }
+                    relay_resolved = code_resolved = nil; return;
+                }
+                [ww endSheet:sheet];
+                if (!ok) { NSAlert *a = [NSAlert new]; a.messageText = @"Play Online"; a.informativeText = err ?: @"Couldn't get a relay."; [a runModal]; return; }
+                if ([from isEqualToString:@"account"] && !getenv("DS_LAUNCHER_PLAY_WINDOW")) {   /* friends without the lobby need the relay and the room code */
+                    NSString *invite = [NSString stringWithFormat:@"Relay %@, room %@", relay_resolved, pretty(canon(values[@"host_code"]))];
+                    NSAlert *a = [NSAlert new]; a.messageText = @"Your relay is ready";
+                    a.informativeText = [NSString stringWithFormat:@"%@%@. Friends set Relay From to Edgegap, type the relay under Relay, and join room %@.",
+                                         relay_resolved, [relay_running[@"location"] length] ? [NSString stringWithFormat:@" (%@)", relay_running[@"location"]] : @"",
+                                         pretty(canon(values[@"host_code"]))];
+                    [a addButtonWithTitle:@"Copy and Play"]; [a addButtonWithTitle:@"Play"];
+                    if ([a runModal] == NSAlertFirstButtonReturn) { [NSPasteboard.generalPasteboard clearContents]; [NSPasteboard.generalPasteboard setString:invite forType:NSPasteboardTypeString]; }
+                }
+                result = 1; [NSApp stopModal];
+            });
+        });
     };
     v.onQuit = ^{ result = 0; [NSApp stopModal]; };
     [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillCloseNotification object:w queue:nil usingBlock:^(NSNotification *n) { (void)n; [NSApp stopModal]; }];
@@ -1270,10 +1504,17 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
         static double lastT; if (getenv("DS_LAUNCHER_TIMING") && t - lastT >= 1) { fprintf(stderr, "fps: %.0f\n", frames_drawn / (t - lastT)); frames_drawn = 0; lastT = t; if (t > 6) [NSApp stopModal]; }
     }];
     [[NSRunLoop currentRunLoop] addTimer:anim forMode:NSRunLoopCommonModes];
+    if (getenv("DS_LAUNCHER_PLAY_WINDOW"))                     /* tests: Play pressed through this window (the relay sheet included) */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (v.onPlay) v.onPlay(); });
     [NSApp runModalForWindow:w];
     [anim invalidate];
     [w orderOut:nil];
-    if (!result) return 0;
+    if (!result) { offer_stop_relay(); return 0; }
+    if (getenv("DS_LAUNCHER_PLAY_WINDOW")) {                   /* ... and what Play would start the game with, without starting it */
+        relay_env(data);
+        for (NSString *n in @[@"R6_RELAY", @"R6_ROOM", @"R6_RELAY_CODE"]) printf("launcher: %s=%s\n", n.UTF8String, getenv(n.UTF8String) ?: "(unset)");
+        exit(0);
+    }
     relay_env(data); apply();
     return 1;
 }

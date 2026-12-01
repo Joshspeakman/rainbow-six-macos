@@ -21,16 +21,24 @@ Behind a proxy that announces each client with the PROXY protocol (v1, the text 
 handler), --proxy-protocol takes the client's address from that header; otherwise every player would seem to come from
 the proxy and share one address's limits. A connection without a valid header is then dropped.
 
+On Edgegap (its injected ARBITRIUM_* variables are set) there is no proxy in front: --proxy-protocol is ignored, and
+the relay stops its own deployment after EDGEGAP_IDLE_MINUTES (10) with no room and nobody connected.
+On SIGTERM (a stop, a deploy, Edgegap's time limit) every connection is sent ERROR "the relay is shutting down" and
+closed, and the relay exits 0.
+
 Usage: r6relay.py [--port 2346 --port 443 ...] [--host 0.0.0.0] [--proxy-protocol]. Standard library only (Python 3.8+).
-Deploying it: docs/R6-RELAY.md, "Running the relay" (Dockerfile and fly.toml beside this file)."""
+Deploying it: docs/R6-RELAY.md, "Running the relay" (Dockerfile, fly.toml and edgegap.json beside this file)."""
 import argparse
 import asyncio
 import collections
 import logging
+import os
 import secrets
+import signal
 import socket
 import struct
 import time
+import urllib.request
 
 HELLO, ROOM, OPEN, DATA, CLOSE, PING, PONG, ERROR = range(1, 9)
 VERSION = 'R6R1'
@@ -113,6 +121,29 @@ class Relay:
         self.conns = collections.Counter()
         self.hosted = collections.Counter()
         self.bad = collections.defaultdict(collections.deque)
+        self.live = set()                        # every open connection, for a clean shutdown and the idle stop
+        self.last_busy = time.monotonic()
+
+    def busy(self):
+        return bool(self.live) or bool(self.rooms)
+
+    def shutdown(self):
+        """SIGTERM: everyone told, every connection closed."""
+        for c in list(self.live):
+            c.send(ERROR, 0, b'the relay is shutting down')
+            c.close()
+
+    async def idle_stop(self, seconds, stop):
+        """On Edgegap: stop this deployment once nobody has been here for `seconds`."""
+        while True:
+            await asyncio.sleep(min(5.0, max(seconds / 4, 0.5)))
+            now = time.monotonic()
+            if self.busy():
+                self.last_busy = now
+            elif now - self.last_busy > seconds:
+                log.info('nobody here for %g minutes: stopping this deployment', seconds / 60)
+                await asyncio.get_running_loop().run_in_executor(None, stop)
+                return
 
     def new_code(self):
         while True:
@@ -127,6 +158,14 @@ class Relay:
 
     async def serve(self, reader, writer):
         c = Conn(reader, writer)
+        self.live.add(c)
+        try:
+            await self._serve(c, reader, writer)
+        finally:
+            self.live.discard(c)
+            self.last_busy = time.monotonic()
+
+    async def _serve(self, c, reader, writer):
         if self.proxy_protocol:                  # the client's own address, before any limit is counted
             async def header():                  # not "PROXY ": dropped at once, not after HELLO_TIMEOUT
                 start = await reader.readexactly(6)
@@ -200,6 +239,20 @@ class Relay:
                 room.host.send(CLOSE, peer)
 
 
+def edgegap_self_stop():
+    """On Edgegap: a function that stops this deployment (its injected ARBITRIUM_DELETE_URL/TOKEN), else None."""
+    url, token = os.environ.get('ARBITRIUM_DELETE_URL', ''), os.environ.get('ARBITRIUM_DELETE_TOKEN', '')
+    if not url or not token: return None
+
+    def stop():
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, method='DELETE', headers={'Authorization': token}), timeout=15) as r:
+                log.info('self-stop: Edgegap answered %d', r.status)
+        except Exception as e:                   # Edgegap's own time limit still ends it
+            log.info('self-stop failed: %s', e)
+    return stop
+
+
 async def main(argv=None):
     ap = argparse.ArgumentParser(description='Rainbow Six co-op relay')
     ap.add_argument('--host', default='0.0.0.0')
@@ -207,11 +260,31 @@ async def main(argv=None):
     ap.add_argument('--proxy-protocol', action='store_true', help="each connection starts with a PROXY v1 header (behind Fly.io's proxy_proto)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
-    relay = Relay(proxy_protocol=a.proxy_protocol)
+    on_edgegap = bool(os.environ.get('ARBITRIUM_REQUEST_ID'))
+    if on_edgegap and a.proxy_protocol:
+        log.info('on Edgegap: no proxy in front, so --proxy-protocol is ignored')
+    relay = Relay(proxy_protocol=a.proxy_protocol and not on_edgegap)
     servers = [await asyncio.start_server(relay.serve, a.host, p) for p in (a.port or [2346])]
     for s in servers:
         for sock in s.sockets: log.info('listening on %s:%d', *sock.getsockname()[:2])
-    await asyncio.gather(*(s.serve_forever() for s in servers))
+    tasks = []
+    stop = edgegap_self_stop()
+    if stop:
+        minutes = float(os.environ.get('EDGEGAP_IDLE_MINUTES', '10') or 10)
+        log.info('on Edgegap: deployment %s; it stops itself after %g minutes with nobody connected',
+                 os.environ.get('ARBITRIUM_REQUEST_ID', '?'), minutes)
+        tasks.append(asyncio.ensure_future(relay.idle_stop(minutes * 60, stop)))
+    done = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try: loop.add_signal_handler(sig, lambda s=sig: (log.info('%s: closing', signal.Signals(s).name), done.set()))
+        except (NotImplementedError, RuntimeError): pass        # Windows: Ctrl+C still raises KeyboardInterrupt
+    await done.wait()
+    relay.shutdown()
+    for s in servers: s.close()
+    for t in tasks: t.cancel()
+    await asyncio.sleep(0.2)                     # the ERROR frames out
+    log.info('closed')
 
 
 if __name__ == '__main__':

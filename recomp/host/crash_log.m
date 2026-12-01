@@ -81,7 +81,14 @@ static NSString *crashlog_scrub_as(NSString *text, NSString *home, NSString *use
 static NSString *crashlog_scrub(NSString *text)
 {
     char hn[256] = ""; gethostname(hn, sizeof hn - 1);
-    return crashlog_scrub_as(text, NSHomeDirectory(), NSUserName(), NSFullUserName(), @(hn));
+    NSString *s = crashlog_scrub_as(text, NSHomeDirectory(), NSUserName(), NSFullUserName(), @(hn));
+    /* CRASHLOG_PRIVATE (the launcher's): servers the game was given (a relay, a lobby), one per line, longest first:
+     * a log line such as "can't reach the relay <name>" names them, and a report must not */
+    const char *priv = getenv("CRASHLOG_PRIVATE");
+    NSArray *words = [[@(priv ?: "") componentsSeparatedByString:@"\n"] sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return a.length > b.length ? NSOrderedAscending : a.length < b.length ? NSOrderedDescending : NSOrderedSame; }];
+    for (NSString *w in words) if (w.length > 2) s = [s stringByReplacingOccurrencesOfString:w withString:@"(server)" options:NSCaseInsensitiveSearch range:NSMakeRange(0, s.length)];
+    return s;
 }
 
 /* A section of the runtime's report: the lines after its heading, up to the next heading (a line in capitals). */
