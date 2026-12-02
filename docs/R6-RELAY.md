@@ -69,6 +69,7 @@ launcher does the same.
 | Room Code | top | `R6RelayJoinCode` | Join |
 | Relay | Multiplayer | `R6RelayServer`: none built in; the player types or pastes theirs (or a friend's), and it is kept | Play Online on |
 | Find a Game | Multiplayer | (none) | Join: the relay's public rooms; picking one fills in Room Code (a room with a password asks for it, kept as its hash only until the game starts) |
+| Password (joining) | Multiplayer | `R6RelayJoinPassHash`: the hash of the password the host gave (Find a Game asks it; a code typed by hand needs it typed here) | Join |
 | Listing | Multiplayer | `R6RelayListing`: `private` or `public` | Host |
 | Room Name | Multiplayer | `R6RelayRoomName` (empty: "Rainbow Six game") | Host, Public |
 | Password | Multiplayer | `R6RelayPassHash`: only the password's hash, SHA-256 of `room:` and the password, 16 hex digits | Host |

@@ -75,7 +75,15 @@ try:
     for tag, pw in (('nopw', None), ('wrongpw', 'hunter3')):
         out, st = join(tag, pw); assert st.get('message') == 'wrong password', (tag, out, st)
     out, st = join('rightpw', 'hunter2'); assert out[:1] == ['ok'], (out, st)
-    print('room list e2e: OK (public rooms listed by the launch window, a private one not; a room with a password refuses no password and a wrong one, takes the right one)')
+    # a code typed by hand and the Password row: the launcher hands the game the hash it checks (DS_LAUNCHER_APPLY)
+    data2 = tmp / 'data2'; data2.mkdir()
+    rows = {'R6RelayMode': 'join', 'R6RelayServer': addr, 'R6RelayJoinCode': 'TMV-4Q2', 'R6RelayJoinPassHash': pw_hash('hunter2')}
+    (data2 / 'registry.txt').write_text(''.join(f'{KEY}\t{n}\t1\t{(v + chr(0)).encode().hex()}\n' for n, v in rows.items()))
+    r = subprocess.run([a.app, '--exe', str(exe), '--game', a.game, '--data', str(data2)],
+                       env=dict(os.environ, DS_LAUNCHER_SHOT=str(tmp / 'x.png'), DS_LAUNCHER_APPLY='1'), capture_output=True, text=True, timeout=60)
+    given = dict(l[len('launcher: '):].split('=', 1) for l in r.stdout.splitlines() if l.startswith('launcher: R6_'))
+    assert given.get('R6_ROOM') == 'TMV4Q2' and given.get('R6_RELAY_PASS') == pw_hash('hunter2'), given
+    print('room list e2e: OK (public rooms listed by the launch window, a private one not; a room with a password refuses no password and a wrong one, takes the right one; a typed code with the Password row hands the game the hash)')
 finally:
     for p in procs:
         if p.stdin: p.stdin.close()

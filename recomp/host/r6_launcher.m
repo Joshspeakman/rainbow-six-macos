@@ -181,7 +181,12 @@ static void row_label(NSString *rid, NSString **val, NSString **note)
 {
     NSDictionary *r = rows[rid]; *note = str(r[@"note"]) ?: @"";
     if ([str(r[@"type"]) isEqualToString:@"text"]) {
-        if (row_secret(rid)) { *val = values[rid].length ? @"Password Set" : @"No Password"; if (values[rid].length) *note = @"Friends type it to join · Return to change; empty clears it"; return; }
+        if (row_secret(rid)) {
+            BOOL joining = [rid isEqualToString:@"join_pass"];
+            *val = values[rid].length ? (joining ? @"Password Given" : @"Password Set") : @"No Password";
+            if (values[rid].length) *note = joining ? @"The room's password · Return to change; empty clears it" : @"Friends type it to join · Return to change; empty clears it";
+            return;
+        }
         *val = values[rid].length ? values[rid] : @"(none)"; return;
     }
     if ([str(r[@"type"]) isEqualToString:@"action"]) { *val = str(r[@"action_label"]) ?: @""; return; }   /* Find a Game */
@@ -346,6 +351,8 @@ static void add_online_rows(void)
           @"note": @"The relay's address: name.fly.dev, or host:port", @"visible_if": @{@"online_mode": ON}},
         @{@"id": @"find_game", @"label": @"Find a Game", @"type": @"action", @"action_label": @"Find a Game", @"default": @"",
           @"note": @"Public rooms on this relay · Return to look", @"visible_if": @{@"online_mode": @"join"}},
+        @{@"id": @"join_pass", @"label": @"Password", @"type": @"text", @"secret": @YES, @"reg": @"R6RelayJoinPassHash", @"store": @"sz", @"default": @"", @"textmax": @64,
+          @"note": @"For a room with one: the host's password · Return to type it", @"visible_if": @{@"online_mode": @"join"}},
         @{@"id": @"room_listing", @"label": @"Listing", @"type": @"choice", @"reg": @"R6RelayListing", @"store": @"sz", @"default": @"private", @"note": @"",
           @"visible_if": @{@"online_mode": @"host"},
           @"choices": @[@{@"value": @"private", @"label": @"Private", @"note": @"Only friends you give the code to can join"},
@@ -364,7 +371,7 @@ static void add_online_rows(void)
     top_all = t;
     /* MULTIPLAYER (or an ONLINE panel before KEY GUIDE, when the spec has no MULTIPLAYER): the relay first, then the
      * room's listing, name and password (a host's), or Find a Game (a joiner's) */
-    NSArray *online = @[@"relay_server", @"find_game", @"room_listing", @"room_name", @"room_pass"];
+    NSArray *online = @[@"relay_server", @"find_game", @"join_pass", @"room_listing", @"room_name", @"room_pass"];
     NSMutableArray *g = [groups mutableCopy]; NSInteger mp = -1;
     for (NSUInteger k = 0; k < g.count; k++) if ([g[k][@"rows"] containsObject:@"player_name"]) { mp = (NSInteger)k; break; }
     if (mp < 0) { mp = MAX(0, (NSInteger)g.count - 1); [g insertObject:@{@"title": @"ONLINE", @"rows": @[], @"guide": @NO} atIndex:(NSUInteger)mp]; }   /* before KEY GUIDE */
@@ -440,7 +447,6 @@ static NSString *room_hash(NSString *pw)
     NSMutableString *s = [NSMutableString string]; for (int k = 0; k < 8; k++) [s appendFormat:@"%02x", h[k]];
     return s;
 }
-static NSString *join_pass;                                       /* a joiner's password hash for the room picked (not kept) */
 /* Play: the runtime's relay settings (relay.c), none with Play Online off */
 static void relay_env(NSString *data)
 {
@@ -467,7 +473,7 @@ static void relay_env(NSString *data)
         if ([values[@"room_pass"] length] == 16) setenv("R6_RELAY_PASS", [values[@"room_pass"] UTF8String], 1);
     } else {
         setenv("R6_ROOM", canon(values[@"join_code"]).UTF8String, 1); setenv("R6_RELAY_LOCAL_PORT", LOCAL_PORT.UTF8String, 1);
-        if (join_pass.length == 16) setenv("R6_RELAY_PASS", join_pass.UTF8String, 1);
+        if ([values[@"join_pass"] length] == 16) setenv("R6_RELAY_PASS", [values[@"join_pass"] UTF8String], 1);
     }
 }
 #include <netdb.h>
@@ -547,7 +553,7 @@ static void find_game(void)
                 if ([p runModal] != NSAlertFirstButtonReturn) return;
                 hash = room_hash(f.stringValue);
             }
-            values[@"join_code"] = pretty(room[@"code"]); join_pass = hash; refresh_top(); return;
+            values[@"join_code"] = pretty(room[@"code"]); values[@"join_pass"] = hash ?: @""; refresh_top(); return;
         }
         if (r == (pick ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn)) continue;   /* Look Again */
         return;
@@ -1068,7 +1074,6 @@ static int frames_drawn;
     if (keep) { NSInteger max = [rows[rid][@"textmax"] integerValue] ?: 31; NSString *t = e.stringValue;
                 if (row_secret(rid)) values[rid] = t.length ? room_hash(t) : @"";   /* only the password's hash is kept */
                 else values[rid] = t.length > (NSUInteger)max ? [t substringToIndex:max] : t;
-                if ([rid isEqualToString:@"join_code"]) join_pass = nil;
                 refresh_top(); }
     [e removeFromSuperview]; [self.window makeFirstResponder:self]; self.needsDisplay = YES;
 }
