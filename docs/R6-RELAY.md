@@ -43,7 +43,9 @@ VPN or needs admin rights, and nothing is left behind when the game closes. The 
 | `R6_RELAY` | Relay address, `host[:port]` (port 2346 by default). Relay mode is on when this and `R6_ROOM` are both set |
 | `R6_ROOM` | `host` to host, or the room code to join (case and dashes don't matter) |
 | `R6_RELAY_CODE` | Host only: the room code to ask for. The launcher picks it and keeps it, so it can show the code before the game starts and friends can reuse it. Without it the relay picks a free code |
-| `R6_RELAY_NAME` | The host's player name, shown in the relay's log only |
+| `R6_RELAY_NAME` | The room's name (what Find a Game shows) |
+| `R6_RELAY_PUBLIC` | Set: the room is Public (in the relay's room list) |
+| `R6_RELAY_PASS` | The room password's hash (the host's, or the one a joiner typed) |
 | `R6_RELAY_BUILD` | The first 16 hex digits (lowercase) of the SHA-256 of the mod's **RainbowSix.exe**, the game executable, never the platform's runtime binary (RainbowSixWindows.exe, the Mac app), which differs per platform: every launcher must hash the same file, or Mac and PC players never match. A joiner whose build differs from the host's is refused |
 | `R6_RELAY_LOCAL_PORT` | Joiner only: the local listener's port (2356 by default, not 2346, which the joining game may bind itself). Different ports let host and joiners share one machine for tests |
 | `R6_RELAY_GAME_PORT` | The game's join port, `MultiplayerGameJoinPort` (2346 by default). Only a host's `listen()` on this port opens a room |
@@ -65,31 +67,23 @@ launcher does the same.
 | Play Online: Off / Host a Room / Join a Room | top, after Controls | `R6RelayMode` (`off`, `host`, `join`) | always |
 | Your Room Code | top | `R6RelayHostCode` | Host. Made once (e.g. `K7Q-M4X`) and kept; the player may type another valid code |
 | Room Code | top | `R6RelayJoinCode` | Join |
-| Relay From | Multiplayer | `R6RelayFrom`: `fly`, `edgegap`, `lobby`, `account` | Play Online on |
-| Relay | Multiplayer | `R6RelayServer`: none built in; the player types theirs, and it is kept | From Fly.io or Edgegap (and a joiner with Your Edgegap) |
-| Lobby Address | Multiplayer | `R6LobbyAddress` | From Edgegap Lobby |
-| Passphrase | Multiplayer | not in the registry: the player's `Application Support/Rainbow Six Launcher/edgegap.json` (0600) | From Edgegap Lobby |
-| API Token | Multiplayer | as the passphrase | From Your Edgegap |
-| Edgegap App, App Version | Multiplayer | `R6EdgegapApp` (`rainbow-six-relay`), `R6EdgegapVersion` (`v1`) | From Your Edgegap |
-| Your Relay: Stop It | Multiplayer | `R6EdgegapRunning`: request id, address, location of a relay this launcher started | while one runs |
+| Relay | Multiplayer | `R6RelayServer`: none built in; the player types or pastes theirs (or a friend's), and it is kept | Play Online on |
+| Find a Game | Multiplayer | (none) | Join: the relay's public rooms; picking one fills in Room Code (a room with a password asks for it, kept as its hash only until the game starts) |
+| Listing | Multiplayer | `R6RelayListing`: `private` or `public` | Host |
+| Room Name | Multiplayer | `R6RelayRoomName` (empty: "Rainbow Six game") | Host, Public |
+| Password | Multiplayer | `R6RelayPassHash`: only the password's hash, SHA-256 of `room:` and the password, 16 hex digits | Host |
 
 With Play Online on, the mod's Online Game List, Private Group, Router and Behind Firewall rows are hidden: relay play
 forces or ignores them (below). With it off, the relay rows are hidden instead.
 
-**Relay From** (where the relay comes from):
-- **Fly.io:** an address typed under Relay, `name` or `name:port` (2346 when none is given): a relay on Fly.io, or
-  anywhere.
-- **Edgegap:** a running Edgegap relay's address *and port* (`<id>.pr.edgegap.net:31504`; Edgegap picks the port).
-- **Edgegap Lobby:** a lobby (edgegap-kit's `lobby/`) holds one Edgegap account for a group. Play as host asks it for
-  a relay near you (it starts one, or hands back the one running) and hands it your room code; Play as joiner asks it
-  where the relay is and, with Room Code left empty, which room.
-- **Your Edgegap:** your own API token. Play as host starts a relay on your account near you, waits for it (about a
-  minute), and offers to copy "Relay <address>, room <code>" for friends. Quitting the launcher, or the game ending,
-  offers to stop it; so does the Your Relay row. A joiner uses the host's relay address under Relay.
+**Relay:** the relay's address, `name.fly.dev` (a bare Fly app name works too) or `host:port` (2346 when none is
+given; an Edgegap relay's address always has its port, as Edgegap gives it). The launcher holds no account, key or
+token: someone in the group runs a relay (the **game-servers** repository has it, with guides for Fly.io and Edgegap)
+and everyone types its address.
 
-While the lobby or Edgegap gets the relay ready, a sheet says what is happening; Cancel stops waiting (and stops a
-relay started on your account that was never used). The passphrase and token never go into `registry.txt`, a log or
-the game's environment.
+A host's room is **Private** (only friends with the code join) or **Public** (listed under Find a Game for everyone on
+the same relay with the same build), and may have a **Password**; the relay keeps the hash, never the password.
+Older launchers (Windows and Linux before this) still host private rooms and join without a password.
 
 A row's `"visible_if": {"online_mode": "host"}` shows it only in that mode.
 
@@ -97,9 +91,10 @@ A row's `"visible_if": {"online_mode": "host"}` shows it only in that mode.
 1. **Checks the code:** 6 characters from the alphabet; case, dashes and spaces don't matter. Anything else gets a
    message, and the game doesn't start.
 2. **Sets the runtime settings:**
-   - `R6_RELAY` is the Relay row, or the relay the lobby or Edgegap gave;
+   - `R6_RELAY` is the Relay row;
    - `R6_RELAY_BUILD` is the first 16 hex digits of the SHA-256 of the mod's `RainbowSix.exe`;
-   - `R6_RELAY_NAME` is the player name;
+   - `R6_RELAY_NAME` is the room's name; a Public room adds `R6_RELAY_PUBLIC=1`, and a password `R6_RELAY_PASS=<hash>`
+     (a joiner's: the hash of the password it was asked for under Find a Game);
    - `R6_RELAY_STATUS` is `<data>/relay-status.txt`;
    - the host gets `R6_ROOM=host` and `R6_RELAY_CODE=<code>`; a joiner gets `R6_ROOM=<code>` and
      `R6_RELAY_LOCAL_PORT=2356`.
@@ -110,9 +105,9 @@ A row's `"visible_if": {"online_mode": "host"}` shows it only in that mode.
 Play with Off puts the kept values back, removes the kept copies, and clears every `R6_RELAY*` variable. In the
 game, the host uses Multiplayer, Create Game; a joiner uses Multiplayer, Manual Join, Join (already filled in).
 
-`DS_LAUNCHER_PLAY=1` presses Play at once, for driven tests (headless; the lobby's or Edgegap's relay is fetched
-first); `DS_LAUNCHER_PLAY_WINDOW=1` presses Play through the window, sheet included, and prints what the game would
-start with. `EDGEGAP_API_URL` and `EDGEGAP_PUBLIC_IP` point a test at a stand-in for Edgegap (edgegap-kit's mock). Verified 2026-10-15: a host and a joiner, each started
+`DS_LAUNCHER_PLAY=1` presses Play at once, for driven tests (headless); `DS_LAUNCHER_PLAY_WINDOW=1` presses Play
+through the window and prints what the game would start with; `DS_LAUNCHER_ROOMS=1` prints Find a Game's list for
+the saved relay and exits. Verified 2026-10-15: a host and a joiner, each started
 this way on Windows, met in room 79J3TB on the Fly relay and reached M01; with Off, the player's own values came back.
 
 ## What the bridge does
@@ -136,7 +131,7 @@ TCP. Every message is a frame: `[u8 type][u8 peer][u16 length, big-endian][paylo
 
 | Type | Name | Direction | Payload and meaning |
 |---|---|---|---|
-| 01 | HELLO | client → relay | `R6R1 host <build> <CODE or *> <name>` or `R6R1 join <CODE> <build>`. The first frame on a connection, within 10 s. A host's `*` lets the relay pick the code; a code already open gets `room code in use` |
+| 01 | HELLO | client → relay | `R6R1 host <build> <CODE or *> <listing> <name>`, `R6R1 join <CODE> <build> <password hash or ->` or `R6R1 list <build>`; `<listing>`: `pub` or `priv`, then `:<password hash>` when the room has one (an older host's name in its place: private; an older joiner's hello ends at `<build>`). The first frame on a connection, within 10 s. A host's `*` lets the relay pick the code; a code already open gets `room code in use` |
 | 02 | ROOM | relay → host | The room's code |
 | 03 | OPEN | relay → host | Joiner `<peer>` (1-15) arrived |
 | 03 | OPEN | relay → joiner | peer 0: you are in the room |
@@ -144,7 +139,8 @@ TCP. Every message is a frame: `[u8 type][u8 peer][u16 length, big-endian][paylo
 | 05 | CLOSE | both ways | That joiner's connection ended. To a joiner it means the host closed it; the relay then hangs up |
 | 06 | PING | either side | Answered with 07 PONG carrying the same payload. Clients ping every 15 s |
 | 07 | PONG | either side | |
-| 08 | ERROR | relay → client | Text: `no such room`, `room full`, `room code in use`, `bad room code`, `version: ...`, `too many wrong codes, wait a minute`, `relay full, try again later`. The relay then hangs up |
+| 09 | ROOMS | relay → client | The answer to a list: the public rooms of that build, a line each, `CODE<TAB>players<TAB>16<TAB>locked 0/1<TAB>name`; then the relay hangs up |
+| 08 | ERROR | relay → client | Text: `wrong password`, `no such room`, `room full`, `room code in use`, `bad room code`, `version: ...`, `too many wrong codes, wait a minute`, `relay full, try again later`. The relay then hangs up |
 
 Room codes are 6 characters from `BCDFGHJKMPQRTVWXY2346789` (no vowels, and no 0/O, 1/I/L or 5/S).
 
@@ -189,19 +185,11 @@ own choosing. `recomp/relay/edgegap.json` is its app version: TCP **2346** named
 restart policy *never*, at most 12 hours (Edgegap's own limit is 24). On Edgegap (its `ARBITRIUM_*` variables set)
 the relay ignores `--proxy-protocol` (nothing is in front of it) and stops its own deployment after
 `EDGEGAP_IDLE_MINUTES` (10) with no room and nobody connected. On SIGTERM it sends every connection ERROR "the relay is
-shutting down" and exits 0. The free tier allows two apps and two versions; this is one of each, updated in place.
+shutting down" and exits 0.
 
-- **Registering the version:** add the repository secrets `EDGEGAP_API_TOKEN`, `EDGEGAP_REGISTRY_USERNAME`,
-  `EDGEGAP_REGISTRY_TOKEN` and the variable `EDGEGAP_REGISTRY_PROJECT`, then push a tag such as `server-v1`: the
-  *Edgegap server* workflow builds `recomp/relay/Dockerfile`, pushes it to Edgegap's registry and creates the version
-  (or points it at the new image). By hand: `docker build --platform linux/amd64` and `docker push` to
-  `registry.edgegap.com/<project>/rainbow-six-relay:<new tag>`, then
-  `python3 recomp/relay/edgegap.py version --config recomp/relay/edgegap.json --tag <new tag>` with those settings
-  in the environment.
-- **Starting one from a terminal:** `EDGEGAP_API_TOKEN=... ./scripts/edgegap-deploy [--ip <a player's public IP> ...]`
-  waits until it is ready and prints `host:port` and the request id; players choose Relay From: Edgegap and type it
-  under Relay. `./scripts/edgegap-stop <request id>` stops it.
-- **Or from the launcher:** Relay From: Your Edgegap, or Edgegap Lobby (above).
+Edgegap gives each deployment its own address and port (`<id>.pr.edgegap.net:31504`): that is what everyone types
+under Relay. The game-servers repository has the steps (an image built by GitHub Actions in your fork, the app
+version, starting and stopping a relay).
 
 ## Tests
 
@@ -209,6 +197,9 @@ shutting down" and exits 0. The free tier allows two apps and two versions; this
 cd recomp/relay && python3 -m unittest test_r6relay      # (the lifecycle on Edgegap: edgegap-kit's mock runs it)
 cd recomp && clang -O1 -g -D_GNU_SOURCE -I runtime/win_include -o relay_test.exe tests/relay_test.c -pthread -lws2_32 -liphlpapi
 python3 tests/relay_e2e.py ./relay_test.exe
+python3 tests/room_list_e2e.py ./relay_test --app <work>/app/RainbowSix --game <the co-op mod's folder>
+                                             # Find a Game (the launcher's own list) and room passwords
+RELAY_E2E_ADDR=host:port python3 tests/room_list_e2e.py ...   # against a relay already running (on Edgegap, say)
 ```
 
 On Linux and macOS, build with `cc -O1 -g -o relay_test tests/relay_test.c -pthread`.

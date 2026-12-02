@@ -1,5 +1,0 @@
-#!/bin/sh
-# Stop an Edgegap deployment of the relay:  EDGEGAP_API_TOKEN=... ./scripts/edgegap-stop <request_id>
-root=$(cd "$(dirname "$0")/.." && pwd)
-if [ $# -ne 1 ]; then echo "usage: $0 <request_id>" >&2; exit 2; fi
-exec python3 "$root/recomp/relay/edgegap.py" stop "$1"

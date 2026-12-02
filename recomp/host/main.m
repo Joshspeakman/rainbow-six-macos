@@ -564,7 +564,6 @@ static void show_report_alert_plain(NSString *title, NSString *path)
 #define CRASHLOG_REPO @"Joshspeakman/rainbow-six-macos"
 #define CRASHLOG_OPTIONS @[]
 #include "crash_log.m"   /* the crash log (launcher option "Keep a crash log"): show_report_alert */
-void (*ds_before_exit)(void);   /* the launcher's last word when the game ends (Rainbow Six: offer to stop an Edgegap relay) */
 static void *game_thread(void *arg)
 {
     (void)arg; char msg[256];
@@ -579,7 +578,6 @@ static void *game_thread(void *arg)
             [win orderOut:nil]; [NSApp setPresentationOptions:NSApplicationPresentationDefault];
             show_report_alert(@"Dungeon Siege stopped unexpectedly.", path);
         }
-        if (ds_before_exit && !test_mode) { [win orderOut:nil]; [NSApp setPresentationOptions:NSApplicationPresentationDefault]; ds_before_exit(); }
         exit((int)code);
     });
     return 0;

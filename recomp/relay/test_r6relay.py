@@ -1,6 +1,7 @@
 """r6relay.py against real loopback sockets: rooms, both directions of DATA, CLOSE either way, errors and limits.
 Run: python -m unittest test_r6relay (from this folder)."""
 import asyncio
+import hashlib
 import struct
 import unittest
 
@@ -159,6 +160,37 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await asyncio.wait_for(r.read(1), 2), b'')
             w.close()
         finally: R.HELLO_TIMEOUT = old
+
+    async def listed(self, build=BUILD):
+        c = await Client.open(self.port, f'R6R1 list {build}')
+        kind, _, body = await c.recv()
+        self.assertEqual(kind, R.ROOMS); self.assertTrue(await c.eof())
+        return [l.split('\t') for l in body.decode().splitlines()]
+
+    async def room(self, words):
+        h = await Client.open(self.port, f'R6R1 host {BUILD} {words}')
+        kind, _, code = await h.recv(); self.assertEqual(kind, R.ROOM)
+        return h, code.decode()
+
+    async def test_public_rooms_are_listed_with_their_players_and_lock(self):
+        pw = hashlib.sha256(b'room:hunter').hexdigest()[:16]
+        _, a = await self.room("K7QM4P pub Night Ops")
+        await self.room(f'TMV4Q2 pub:{pw} Locked one')
+        await self.room('QMX7KD priv Hidden')
+        await self.joined(a)
+        self.assertEqual(await self.listed(), [['K7QM4P', '2', '16', '0', "Night Ops"], ['TMV4Q2', '1', '16', '1', 'Locked one']])
+        self.assertEqual(await self.listed('0000000000000000'), [])
+        self.assertIsNone(R.listing('JOHN'))                             # an older host's name: private
+        self.assertEqual(R.listing('priv'), (False, ''))
+
+    async def test_a_password_is_needed_to_join_a_locked_room(self):
+        pw = hashlib.sha256(b'room:hunter').hexdigest()[:16]
+        _, code = await self.room(f'TMV4Q2 priv:{pw} Locked')
+        for tail in ('', ' -', ' 0123456789abcdef'):
+            j = await Client.open(self.port, f'R6R1 join {code} {BUILD}{tail}')
+            self.assertEqual(await j.recv(), (R.ERROR, 0, b'wrong password'))
+        j = await Client.open(self.port, f'R6R1 join {code} {BUILD} {pw}')
+        self.assertEqual((await j.recv())[:2], (R.OPEN, 0))
 
 
 class ProxyProtocolTest(RelayTest.__base__):

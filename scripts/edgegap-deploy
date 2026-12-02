@@ -1,7 +1,0 @@
-#!/bin/sh
-# Start the co-op relay on Edgegap and print its address (host:port) and request id.
-#   EDGEGAP_API_TOKEN=... ./scripts/edgegap-deploy [--ip <a player's public IP> ...]
-# With no --ip, your own public address places it. Players type the printed host:port under Multiplayer, Relay.
-# Settings: recomp/relay/edgegap.json (EDGEGAP_APP / EDGEGAP_VERSION override its app and version).
-root=$(cd "$(dirname "$0")/.." && pwd)
-exec python3 "$root/recomp/relay/edgegap.py" deploy --config "$root/recomp/relay/edgegap.json" "$@"
