@@ -89,8 +89,8 @@ With the mod's `RainbowSix.exe` and its `r6coop-launcher.json` in the game folde
   that rebinds every action, and the mod's display settings: frame rate, field of view, HUD size, mission resolution,
   full screen or window;
 - missions at any resolution, including your display's own size. The stock game stops at 1024x768;
-- **Play Online**: host or join a room over the internet through a relay (`relay.example.org`, changeable in the
-  launch window), with a short room code and no port forwarding. Mac and Windows players have played co-op through it
+- **Play Online**: host or join a room over the internet through a relay that you or a friend
+  runs (named in the launch window: Multiplayer, Relay; running one: [docs/R6-RELAY.md](docs/R6-RELAY.md)), with a short room code and no port forwarding. Mac and Windows players have played co-op through it
   both ways (see [docs/R6-RELAY.md](docs/R6-RELAY.md)).
 
 Without `r6coop-launcher.json` the launch window has only **Play** and **Quit**, and the settings are in the game's
@@ -338,6 +338,16 @@ The launch window on Linux comes with the co-op mod only: it needs the mod's `r6
 and PySide6 (`pip install PySide6`, or your distribution's package). Otherwise `rainbow-six` starts the game directly.
 The Mac's Mouse Input row doesn't exist on Linux. To update, run `git pull` and `install.sh` again. To uninstall,
 delete the four paths above.
+
+## Crash log
+
+The launch window's **Crash Log** setting ("Keep a crash log") is on unless you turn it off. When the game stops
+unexpectedly, a short log is saved in the data folder's `crash-logs` folder (the newest 20 are kept) and shown to you,
+with Copy, Show the file and **Send report…**. It holds the game and its build, how it ended, where it stopped, your
+macOS version and Mac model, the display options and the end of the session log. Nothing personal is collected: the
+home folder, account and computer names, drive names and network addresses are removed, and no files or game media are
+included. Nothing is sent on its own: Send report opens a GitHub issue page with the text filled in, which you read and
+submit yourself (it needs a GitHub account). With the setting off, crashes are handled as before.
 
 ## How it works
 

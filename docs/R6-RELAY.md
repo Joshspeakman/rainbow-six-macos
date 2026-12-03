@@ -65,7 +65,7 @@ launcher does the same.
 | Play Online: Off / Host a Room / Join a Room | top, after Controls | `R6RelayMode` (`off`, `host`, `join`) | always |
 | Your Room Code | top | `R6RelayHostCode` | Host. Made once (e.g. `K7Q-M4X`) and kept; the player may type another valid code |
 | Room Code | top | `R6RelayJoinCode` | Join |
-| Relay | Multiplayer | `R6RelayServer`, default `relay.example.org:2346` | always |
+| Relay | Multiplayer | `R6RelayServer`: none built in; the player types theirs, and it is kept | always |
 
 A row's `"visible_if": {"online_mode": "host"}` shows it only in that mode.
 
