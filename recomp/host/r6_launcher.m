@@ -159,6 +159,8 @@ static BOOL number(NSString *s, double *out)   /* float() of the Linux launcher:
     if (e == c || *e) return NO;
     *out = v; return YES;
 }
+static BOOL row_secret(NSString *rid) { return [rows[rid][@"secret"] boolValue]; }   /* a room's password: typed as dots, kept as its hash */
+static NSString *trimmed(NSString *s) { return [s ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]; }
 static NSArray<NSDictionary *> *choices(NSString *rid) { return arr(rows[rid][@"choices"]); }
 static NSInteger choice_index(NSString *rid)
 {
@@ -178,7 +180,16 @@ static NSInteger choice_index(NSString *rid)
 static void row_label(NSString *rid, NSString **val, NSString **note)
 {
     NSDictionary *r = rows[rid]; *note = str(r[@"note"]) ?: @"";
-    if ([str(r[@"type"]) isEqualToString:@"text"]) { *val = values[rid].length ? values[rid] : @"(none)"; return; }
+    if ([str(r[@"type"]) isEqualToString:@"text"]) {
+        if (row_secret(rid)) {
+            BOOL joining = [rid isEqualToString:@"join_pass"];
+            *val = values[rid].length ? (joining ? @"Password Given" : @"Password Set") : @"No Password";
+            if (values[rid].length) *note = joining ? @"The room's password · Return to change; empty clears it" : @"Friends type it to join · Return to change; empty clears it";
+            return;
+        }
+        *val = values[rid].length ? values[rid] : @"(none)"; return;
+    }
+    if ([str(r[@"type"]) isEqualToString:@"action"]) { *val = str(r[@"action_label"]) ?: @""; return; }   /* Find a Game */
     NSInteger i = choice_index(rid);
     if (i < 0) { *val = values[rid] ?: @""; return; }
     NSDictionary *c = dict(choices(rid)[i]);
@@ -304,11 +315,19 @@ static NSString *new_code(void)
     for (int k = 0; k < CODE_LEN; k++) [c appendString:[CODE_ALPHABET substringWithRange:NSMakeRange(arc4random_uniform((uint32_t)CODE_ALPHABET.length), 1)]];
     return c;
 }
-static BOOL row_visible(NSString *rid)                            /* "visible_if": {row: value}, all of them */
+static BOOL row_visible(NSString *rid)                            /* "visible_if": {row: value or [values]}, all of them */
 {
     NSDictionary *w = dict(rows[rid][@"visible_if"]);
-    for (NSString *k in w) if (![values[k] ?: @"" isEqualToString:str(w[k]) ?: @""]) return NO;
+    for (NSString *k in w) {
+        NSArray *any = [w[k] isKindOfClass:NSArray.class] ? w[k] : @[str(w[k]) ?: @""];
+        if (![any containsObject:values[k] ?: @""]) return NO;
+    }
     return YES;
+}
+static NSArray<NSString *> *visible_rows(NSArray<NSString *> *ids)
+{
+    NSMutableArray *t = [NSMutableArray array]; for (NSString *rid in ids) if (row_visible(rid)) [t addObject:rid];
+    return t;
 }
 void refresh_top(void)
 {
@@ -318,6 +337,7 @@ void refresh_top(void)
 }
 static void add_online_rows(void)
 {
+    NSArray *ON = @[@"host", @"join"];
     NSArray<NSDictionary *> *add = @[
         @{@"id": @"online_mode", @"label": @"Play Online", @"type": @"choice", @"reg": @"R6RelayMode", @"store": @"sz", @"default": @"off", @"note": @"",
           @"choices": @[@{@"value": @"off", @"label": @"Off", @"note": @"LAN games and addresses, as set in Multiplayer"},
@@ -327,18 +347,39 @@ static void add_online_rows(void)
           @"note": @"Give it to your friends. In the game: Multiplayer, Create Game", @"visible_if": @{@"online_mode": @"host"}},
         @{@"id": @"join_code", @"label": @"Room Code", @"type": @"text", @"reg": @"R6RelayJoinCode", @"store": @"sz", @"default": @"", @"textmax": @7,
           @"note": @"In the game: Multiplayer, Manual Join, Join", @"visible_if": @{@"online_mode": @"join"}},
-        @{@"id": @"relay_server", @"label": @"Relay", @"type": @"text", @"reg": @"R6RelayServer", @"store": @"sz", @"default": DEFAULT_RELAY, @"textmax": @63,
-          @"note": @"The relay everyone in the room uses (yours or a friend's): name or name:port"}];
+        @{@"id": @"relay_server", @"label": @"Relay", @"type": @"text", @"reg": @"R6RelayServer", @"store": @"sz", @"default": DEFAULT_RELAY, @"textmax": @120,
+          @"note": @"The relay's address: name.fly.dev, or host:port", @"visible_if": @{@"online_mode": ON}},
+        @{@"id": @"find_game", @"label": @"Find a Game", @"type": @"action", @"action_label": @"Find a Game", @"default": @"",
+          @"note": @"Public rooms on this relay · Return to look", @"visible_if": @{@"online_mode": @"join"}},
+        @{@"id": @"join_pass", @"label": @"Password", @"type": @"text", @"secret": @YES, @"reg": @"R6RelayJoinPassHash", @"store": @"sz", @"default": @"", @"textmax": @64,
+          @"note": @"For a room with one: the host's password · Return to type it", @"visible_if": @{@"online_mode": @"join"}},
+        @{@"id": @"room_listing", @"label": @"Listing", @"type": @"choice", @"reg": @"R6RelayListing", @"store": @"sz", @"default": @"private", @"note": @"",
+          @"visible_if": @{@"online_mode": @"host"},
+          @"choices": @[@{@"value": @"private", @"label": @"Private", @"note": @"Only friends you give the code to can join"},
+                        @{@"value": @"public", @"label": @"Public", @"note": @"Listed under Find a Game for everyone on this relay"}]},
+        @{@"id": @"room_name", @"label": @"Room Name", @"type": @"text", @"reg": @"R6RelayRoomName", @"store": @"sz", @"default": @"", @"textmax": @32,
+          @"note": @"What Find a Game shows (empty: Rainbow Six game)", @"visible_if": @{@"online_mode": @"host", @"room_listing": @"public"}},
+        @{@"id": @"room_pass", @"label": @"Password", @"type": @"text", @"secret": @YES, @"reg": @"R6RelayPassHash", @"store": @"sz", @"default": @"", @"textmax": @64,
+          @"note": @"Anyone with the code joins · Return to set one", @"visible_if": @{@"online_mode": @"host"}}];
     for (NSDictionary *r in add) if (!rows[r[@"id"]]) { rows[r[@"id"]] = r; [row_order addObject:r[@"id"]]; }
+    /* the mod's own list, group, router and firewall rows are forced or unused through the relay: shown with Play Online Off */
+    for (NSString *rid in @[@"online", @"group", @"router", @"firewall"]) if (rows[rid] && !rows[rid][@"visible_if"]) {
+        NSMutableDictionary *r = [rows[rid] mutableCopy]; r[@"visible_if"] = @{@"online_mode": @"off"}; rows[rid] = r;
+    }
     NSMutableArray *t = [top_ids mutableCopy];
     for (NSString *rid in @[@"online_mode", @"host_code", @"join_code"]) if (![t containsObject:rid]) [t addObject:rid];
     top_all = t;
+    /* MULTIPLAYER (or an ONLINE panel before KEY GUIDE, when the spec has no MULTIPLAYER): the relay first, then the
+     * room's listing, name and password (a host's), or Find a Game (a joiner's) */
+    NSArray *online = @[@"relay_server", @"find_game", @"join_pass", @"room_listing", @"room_name", @"room_pass"];
     NSMutableArray *g = [groups mutableCopy]; NSInteger mp = -1;
     for (NSUInteger k = 0; k < g.count; k++) if ([g[k][@"rows"] containsObject:@"player_name"]) { mp = (NSInteger)k; break; }
     if (mp < 0) { mp = MAX(0, (NSInteger)g.count - 1); [g insertObject:@{@"title": @"ONLINE", @"rows": @[], @"guide": @NO} atIndex:(NSUInteger)mp]; }   /* before KEY GUIDE */
     NSMutableArray *ids = [g[mp][@"rows"] mutableCopy];
-    if (![ids containsObject:@"relay_server"]) [ids addObject:@"relay_server"];
-    NSMutableDictionary *d = [g[mp] mutableCopy]; d[@"rows"] = ids; g[mp] = d; groups = g;
+    [ids removeObjectsInArray:online];
+    [ids insertObjects:online atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, online.count)]];
+    NSMutableDictionary *d = [g[mp] mutableCopy]; d[@"rows"] = ids; g[mp] = d;
+    groups = g;
 }
 static void prepare_online(void)                                  /* at start-up: a host's code is made once, then kept */
 {
@@ -349,9 +390,10 @@ static NSString *online_check(void)                               /* nil, or wha
 {
     NSString *mode = values[@"online_mode"] ?: @"off";
     if (!rows[@"online_mode"] || [mode isEqualToString:@"off"]) return nil;
-    if (![values[@"relay_server"] ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length) return @"Enter the relay address in Multiplayer (Relay).";
+    NSString *relay = trimmed(values[@"relay_server"]);
+    if (!relay.length) return @"Enter the relay address under Multiplayer (Relay).";
     NSString *code = canon(values[[mode isEqualToString:@"host"] ? @"host_code" : @"join_code"]);
-    if ([mode isEqualToString:@"join"] && !code.length) return @"Enter the host's room code.";
+    if ([mode isEqualToString:@"join"] && !code.length) return @"Enter the host's room code, or pick a room under Find a Game.";
     if (!valid_code(code)) return [NSString stringWithFormat:@"A room code is %d letters and digits (no vowels, and no 0, 1 or 5), like %@.", CODE_LEN, pretty(@"K7QM4X")];
     return nil;
 }
@@ -387,18 +429,135 @@ static NSString *build_id(void)
     NSMutableString *s = [NSMutableString string]; for (int k = 0; k < 8; k++) [s appendFormat:@"%02x", h[k]];
     return s;
 }
+/* a relay's address as typed or pasted: host[:port] (a scheme, a path and spaces dropped; a bare name is that Fly.io app) */
+static NSString *relay_address(NSString *typed)
+{
+    NSString *s = trimmed(typed);
+    NSRange r = [s rangeOfString:@"://"]; if (r.location != NSNotFound) s = [s substringFromIndex:NSMaxRange(r)];
+    s = [[[s componentsSeparatedByString:@"/"].firstObject ?: @"" componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsJoinedByString:@""];
+    if (s.length && ![s containsString:@"."] && ![s containsString:@":"] && ![s isEqualToString:@"localhost"]) s = [s stringByAppendingString:@".fly.dev"];
+    return s;
+}
+static NSString *room_name(void) { NSString *n = trimmed(values[@"room_name"]); return n.length ? n : @"Rainbow Six game"; }
+/* a room password's hash, as the relay compares it: the first 16 hex digits of SHA-256("room:" + password) */
+static NSString *room_hash(NSString *pw)
+{
+    NSData *d = [[@"room:" stringByAppendingString:pw ?: @""] dataUsingEncoding:NSUTF8StringEncoding];
+    uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(d.bytes, (CC_LONG)d.length, h);
+    NSMutableString *s = [NSMutableString string]; for (int k = 0; k < 8; k++) [s appendFormat:@"%02x", h[k]];
+    return s;
+}
 /* Play: the runtime's relay settings (relay.c), none with Play Online off */
 static void relay_env(NSString *data)
 {
-    for (NSString *n in @[@"R6_RELAY", @"R6_ROOM", @"R6_RELAY_CODE", @"R6_RELAY_NAME", @"R6_RELAY_BUILD", @"R6_RELAY_STATUS", @"R6_RELAY_LOCAL_PORT"]) unsetenv(n.UTF8String);
+    for (NSString *n in @[@"R6_RELAY", @"R6_ROOM", @"R6_RELAY_CODE", @"R6_RELAY_NAME", @"R6_RELAY_BUILD", @"R6_RELAY_STATUS", @"R6_RELAY_LOCAL_PORT", @"R6_RELAY_PUBLIC", @"R6_RELAY_PASS"]) unsetenv(n.UTF8String);
     NSString *mode = values[@"online_mode"] ?: @"off";
     if (!rows[@"online_mode"] || [mode isEqualToString:@"off"]) return;
-    setenv("R6_RELAY", [values[@"relay_server"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].UTF8String, 1);
+    setenv("R6_RELAY", relay_address(values[@"relay_server"]).UTF8String, 1);
     setenv("R6_RELAY_BUILD", build_id().UTF8String, 1);
-    setenv("R6_RELAY_NAME", ([values[@"player_name"] length] ? values[@"player_name"] : @"player").UTF8String, 1);
+    setenv("R6_RELAY_NAME", room_name().UTF8String, 1);
     setenv("R6_RELAY_STATUS", [data stringByAppendingPathComponent:@"relay-status.txt"].UTF8String, 1);
-    if ([mode isEqualToString:@"host"]) { setenv("R6_ROOM", "host", 1); setenv("R6_RELAY_CODE", canon(values[@"host_code"]).UTF8String, 1); }
-    else { setenv("R6_ROOM", canon(values[@"join_code"]).UTF8String, 1); setenv("R6_RELAY_LOCAL_PORT", LOCAL_PORT.UTF8String, 1); }
+    {   /* the crash log keeps the relay and the lobby out of a report (crash_log.m) */
+        NSMutableArray *priv = [NSMutableArray array];
+        for (NSString *addr in @[@(getenv("R6_RELAY") ?: ""), trimmed(values[@"relay_server"])]) {
+            if (!addr.length) continue;
+            [priv addObject:addr];
+            NSString *h = [addr containsString:@"://"] ? [NSURL URLWithString:addr].host : [addr componentsSeparatedByString:@":"].firstObject;
+            if (h.length && ![h isEqualToString:@"localhost"] && ![h hasPrefix:@"127."]) [priv addObject:h];
+        }
+        setenv("CRASHLOG_PRIVATE", [priv componentsJoinedByString:@"\n"].UTF8String, 1);
+    }
+    if ([mode isEqualToString:@"host"]) {
+        setenv("R6_ROOM", "host", 1); setenv("R6_RELAY_CODE", canon(values[@"host_code"]).UTF8String, 1);
+        if ([values[@"room_listing"] isEqualToString:@"public"]) setenv("R6_RELAY_PUBLIC", "1", 1);
+        if ([values[@"room_pass"] length] == 16) setenv("R6_RELAY_PASS", [values[@"room_pass"] UTF8String], 1);
+    } else {
+        setenv("R6_ROOM", canon(values[@"join_code"]).UTF8String, 1); setenv("R6_RELAY_LOCAL_PORT", LOCAL_PORT.UTF8String, 1);
+        if ([values[@"join_pass"] length] == 16) setenv("R6_RELAY_PASS", [values[@"join_pass"] UTF8String], 1);
+    }
+}
+#include <netdb.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+/* Find a Game: the relay's public rooms of this build ("R6R1 list <build>", answered with one ROOMS frame), each
+ * @{code, players, max, locked, name}; nil and *err if the relay can't be asked. Blocks a few seconds at most. */
+static NSArray<NSDictionary *> *rooms_fetch(NSString *addr, NSString *build, NSString **err)
+{
+    NSString *host = addr, *port = @"2346"; NSRange c = [addr rangeOfString:@":" options:NSBackwardsSearch];
+    if (c.location != NSNotFound) { host = [addr substringToIndex:c.location]; port = [addr substringFromIndex:c.location + 1]; }
+    struct addrinfo hint = {0}, *res = NULL; hint.ai_family = AF_UNSPEC; hint.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host.UTF8String, port.UTF8String, &hint, &res) || !res) { *err = [NSString stringWithFormat:@"Can't find the relay %@.", host]; return nil; }
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) { freeaddrinfo(res); *err = @"Can't open a connection."; return nil; }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    int rc = connect(fd, res->ai_addr, res->ai_addrlen); freeaddrinfo(res);
+    struct pollfd pf = {fd, POLLOUT, 0};
+    if (rc < 0 && (errno != EINPROGRESS || poll(&pf, 1, 4000) != 1 || (pf.revents & (POLLERR | POLLHUP)))) { close(fd); *err = [NSString stringWithFormat:@"Can't reach the relay %@.", addr]; return nil; }
+    const char *t = [NSString stringWithFormat:@"R6R1 list %@", build].UTF8String; size_t tl = MIN(strlen(t), (size_t)200);
+    uint8_t req[4 + 200], ans[4100]; req[0] = 1; req[1] = 0; req[2] = (uint8_t)(tl >> 8); req[3] = (uint8_t)tl; memcpy(req + 4, t, tl);
+    NSData *body = nil; NSString *refused = nil;
+    if (send(fd, req, 4 + tl, 0) > 0) {
+        size_t got = 0, need = 4; double until = CFAbsoluteTimeGetCurrent() + 4;
+        while (got < need && got < sizeof ans && CFAbsoluteTimeGetCurrent() < until) {
+            struct pollfd q = {fd, POLLIN, 0}; if (poll(&q, 1, 500) != 1) continue;
+            ssize_t n = recv(fd, ans + got, sizeof ans - got, 0); if (n <= 0) break; got += (size_t)n;
+            if (got >= 4) need = 4 + ((size_t)ans[2] << 8 | ans[3]);
+        }
+        if (got >= need) {
+            if (ans[0] == 9) body = [NSData dataWithBytes:ans + 4 length:need - 4];
+            else if (ans[0] == 8) refused = [[NSString alloc] initWithBytes:ans + 4 length:need - 4 encoding:NSUTF8StringEncoding];
+        }
+    }
+    close(fd);
+    if (refused) { *err = [refused hasPrefix:@"version"] || [refused hasPrefix:@"bad hello"] ? @"That relay is another kind (or an older one without a room list)." : refused; return nil; }
+    if (!body) { *err = [NSString stringWithFormat:@"The relay %@ didn't answer.", addr]; return nil; }
+    NSMutableArray *rooms = [NSMutableArray array];
+    for (NSString *l in [[[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"]) {
+        NSArray *f = [l componentsSeparatedByString:@"\t"]; if (f.count < 5 || !valid_code(f[0])) continue;
+        [rooms addObject:@{@"code": f[0], @"players": f[1], @"max": f[2], @"locked": @([f[3] isEqual:@"1"]), @"name": f[4]}];
+    }
+    return rooms;
+}
+/* Find a Game: the list in a sheet-like alert; picking a room fills in Room Code (and asks a password room's password,
+ * kept as its hash only until the game starts) */
+static void find_game(void)
+{
+    NSString *addr = relay_address(values[@"relay_server"]);
+    if (!addr.length) { NSAlert *a = [NSAlert new]; a.messageText = @"Find a Game"; a.informativeText = @"Enter the relay's address first (Relay)."; [a runModal]; return; }
+    for (;;) {
+        __block NSArray *rooms = nil; __block NSString *err = nil; NSString *build = build_id();
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ NSString *e = nil; rooms = rooms_fetch(addr, build, &e); err = e; dispatch_semaphore_signal(done); });
+        while (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW)) [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        NSAlert *a = [NSAlert new]; a.messageText = @"Find a Game"; NSPopUpButton *pick = nil;
+        if (!rooms) a.informativeText = err ?: @"The relay didn't answer.";
+        else if (!rooms.count) a.informativeText = [NSString stringWithFormat:@"No public rooms on %@ right now. A host sets Listing to Public; or join with a code from a friend.", addr];
+        else {
+            a.informativeText = [NSString stringWithFormat:@"Public rooms on %@:", addr];
+            pick = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 340, 26) pullsDown:NO];
+            for (NSDictionary *r in rooms)
+                [pick addItemWithTitle:[NSString stringWithFormat:@"%@ · %@ of %@ players%@ · %@", r[@"name"], r[@"players"], r[@"max"], [r[@"locked"] boolValue] ? @" · password" : @"", pretty(r[@"code"])]];
+            a.accessoryView = pick;
+        }
+        if (pick) [a addButtonWithTitle:@"Join"];
+        [a addButtonWithTitle:@"Look Again"]; [a addButtonWithTitle:@"Cancel"];
+        NSModalResponse r = [a runModal];
+        if (pick && r == NSAlertFirstButtonReturn) {
+            NSDictionary *room = rooms[(NSUInteger)pick.indexOfSelectedItem]; NSString *hash = nil;
+            if ([room[@"locked"] boolValue]) {
+                NSAlert *p = [NSAlert new]; p.messageText = @"Password"; p.informativeText = [NSString stringWithFormat:@"%@ has a password. The host can tell you it.", room[@"name"]];
+                NSSecureTextField *f = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 300, 24)]; p.accessoryView = f;
+                [p addButtonWithTitle:@"Join"]; [p addButtonWithTitle:@"Cancel"]; [p layout]; p.window.initialFirstResponder = f;
+                if ([p runModal] != NSAlertFirstButtonReturn) return;
+                hash = room_hash(f.stringValue);
+            }
+            values[@"join_code"] = pretty(room[@"code"]); values[@"join_pass"] = hash ?: @""; refresh_top(); return;
+        }
+        if (r == (pick ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn)) continue;   /* Look Again */
+        return;
+    }
 }
 
 /* reads r6coop-launcher.json: the game folder's, else a copy in the app; NO when there is none (or it can't be read) */
@@ -505,7 +664,7 @@ static void fill(NSRect r, NSColor *c) { [c setFill]; NSRectFill(r); }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
 // ---- model
-- (NSArray<NSString *> *)items { return self.open < 0 ? top_ids : groups[self.open][@"rows"]; }
+- (NSArray<NSString *> *)items { return self.open < 0 ? top_ids : visible_rows(groups[self.open][@"rows"]); }
 - (BOOL)guide { return self.open >= 0 && [groups[self.open][@"guide"] boolValue]; }
 - (NSInteger)perColumn { return ((NSInteger)self.guideBox.size.height - 34) / LINE; }
 - (NSInteger)pages { NSInteger per = self.perColumn * 2; return MAX(1, ((NSInteger)actions.count + per - 1) / per); }
@@ -591,7 +750,8 @@ static void fill(NSRect r, NSColor *c) { [c setFill]; NSRectFill(r); }
     if (![self.editRid isEqualToString:rid]) draw_text(val, F_DISP(tight ? 16 : 19), hot ? NSColor.whiteColor : TEXT, vr, NSTextAlignmentLeft);
     else { [TEAL setStroke]; NSBezierPath *b = [NSBezierPath bezierPathWithRect:NSInsetRect(self.edit.frame, -1.5, -1.5)]; b.lineWidth = 1; [b stroke]; }
     draw_text(note, F_BODY(tight ? 11 : 12.5), NOTE, tight ? NSMakeRect(x + 220, r.origin.y + h * 0.52, vw, h * 0.42) : NSMakeRect(x + 220, top + 23, vw, 16), NSTextAlignmentLeft);
-    if (!text) {
+    if ([str(rows[rid][@"type"]) isEqualToString:@"action"]) ktext(@"LOOK", F_LBL(10), hot ? RED : TEAL_DIM, 1.5, NSMakeRect(NSMaxX(r) - 52, r.origin.y, 40, h), NSTextAlignmentRight);
+    else if (!text) {
         NSColor *ac = hot ? TEAL : TEAL_DIM; CGFloat cy = NSMidY(r) + 4;
         tri(NSMakePoint(NSMaxX(r) - 62, cy), 6, NO, ac); tri(NSMakePoint(NSMaxX(r) - 22, cy), 6, YES, ac);
         NSInteger n = (NSInteger)choices(rid).count, sel = choice_index(rid);      /* the choices as lights (a few of them) */
@@ -879,12 +1039,12 @@ static int frames_drawn;
             NSRect r = [self groupRect:g]; BOOL hot = self.focus == (NSInteger)top_ids.count + g || self.hover == HIT_GROUP + g;
             [self plate:r hot:hot];
             NSMutableArray *sum = [NSMutableArray array];
-            for (NSString *rid in groups[g][@"rows"]) { NSString *v, *n; row_label(rid, &v, &n); if (v.length) [sum addObject:v]; }
+            for (NSString *rid in visible_rows(groups[g][@"rows"])) { NSString *v, *n; row_label(rid, &v, &n); if (v.length && !row_secret(rid)) [sum addObject:v]; }
             BOOL guide = [groups[g][@"guide"] boolValue];
             NSString *big = guide ? (@{@"classic": @"Classic Keys", @"modern": @"Modern Keys", @"keyboard": @"Keyboard Only"}[layout_name()] ?: @"Custom Keys") : sum.firstObject ?: @"";
             NSString *small = guide ? @"Every action's keys; rebind any of them" : sum.count > 1 ? [[sum subarrayWithRange:NSMakeRange(1, sum.count - 1)] componentsJoinedByString:@"  ·  "] : @"";
             ktext([groups[g][@"title"] uppercaseString], F_LBL(11.5), hot ? TEAL : [TEAL colorWithAlphaComponent:0.85], 2.4, NSMakeRect(r.origin.x + 16, r.origin.y + 7, r.size.width - 60, 14), NSTextAlignmentLeft);
-            NSInteger nrows = guide ? 0 : (NSInteger)[groups[g][@"rows"] count];
+            NSInteger nrows = guide ? 0 : (NSInteger)visible_rows(groups[g][@"rows"]).count;
             for (NSInteger i = 0; i < MIN(nrows, (NSInteger)8); i++) fill(NSMakeRect(NSMaxX(r) - 16 - (MIN(nrows, 8) - i) * 6, r.origin.y + 10, 4, 4), i == 0 ? (hot ? RED : TEAL) : [TEAL_DIM colorWithAlphaComponent:0.6]);
             draw_text(big, F_DISP(19), hot ? NSColor.whiteColor : TEXT, NSMakeRect(r.origin.x + 16, r.origin.y + 22, r.size.width - 30, 22), NSTextAlignmentLeft);
             draw_text(small, F_BODY(12), NOTE, NSMakeRect(r.origin.x + 16, r.origin.y + 43, r.size.width - 30, 15), NSTextAlignmentLeft);
@@ -899,7 +1059,7 @@ static int frames_drawn;
 - (void)editBegin:(NSInteger)k
 {
     NSString *rid = self.items[k]; NSRect r = [self rowRect:k];
-    NSTextField *e = [NSTextField textFieldWithString:values[rid] ?: @""];
+    NSTextField *e = row_secret(rid) ? [NSSecureTextField textFieldWithString:@""] : [NSTextField textFieldWithString:values[rid] ?: @""];   /* (a password starts empty) */
     e.frame = NSMakeRect(r.origin.x + 218, r.origin.y + floor((r.size.height - 24) / 2), r.size.width - 280, 24);
     e.bordered = NO; e.bezeled = NO; e.focusRingType = NSFocusRingTypeNone; e.drawsBackground = YES;
     e.backgroundColor = rgb(12, 34, 38); e.textColor = TEXT; e.font = arial(14.5, @"ArialMT"); e.delegate = self;
@@ -911,7 +1071,10 @@ static int frames_drawn;
 {
     NSTextField *e = self.edit; NSString *rid = self.editRid; if (!e) return;
     self.edit = nil; self.editRid = nil;
-    if (keep) { NSInteger max = [rows[rid][@"textmax"] integerValue] ?: 31; NSString *t = e.stringValue; values[rid] = t.length > (NSUInteger)max ? [t substringToIndex:max] : t; refresh_top(); }
+    if (keep) { NSInteger max = [rows[rid][@"textmax"] integerValue] ?: 31; NSString *t = e.stringValue;
+                if (row_secret(rid)) values[rid] = t.length ? room_hash(t) : @"";   /* only the password's hash is kept */
+                else values[rid] = t.length > (NSUInteger)max ? [t substringToIndex:max] : t;
+                refresh_top(); }
     [e removeFromSuperview]; [self.window makeFirstResponder:self]; self.needsDisplay = YES;
 }
 - (void)controlTextDidChange:(NSNotification *)n
@@ -1003,7 +1166,9 @@ static int frames_drawn;
 {
     NSArray *it = self.items;
     if (k < (NSInteger)it.count && !self.guide) {
-        if ([str(rows[it[k]][@"type"]) isEqualToString:@"text"]) [self editBegin:k]; else cycle(it[k], 1);
+        if ([str(rows[it[k]][@"type"]) isEqualToString:@"text"]) [self editBegin:k];
+        else if ([str(rows[it[k]][@"type"]) isEqualToString:@"action"]) { find_game(); refresh_top(); if (self.focus >= (NSInteger)self.items.count) self.focus = MAX(0, (NSInteger)self.items.count - 1); }
+        else { cycle(it[k], 1); refresh_top(); }
     } else if (self.open < 0 && k >= (NSInteger)top_ids.count && k < (NSInteger)(top_ids.count + groups.count)) {
         self.open = k - (NSInteger)top_ids.count; self.focus = 0; self.bind = -1; self.scroll = 0; self.hover = HIT_NONE;
     }
@@ -1073,7 +1238,26 @@ static BOOL save_all(NSString *data, NSString *kmpName, NSString **why)
 /* Shows the launch window (modal) unless DS_NO_LAUNCHER is set; returns 0 to quit. DS_LAUNCHER_SHOT=<png> renders it
  * to an image instead (development): DS_LAUNCHER_OPEN=<group title> with that group's panel open, DS_LAUNCHER_PICK=<
  * layout> that layout chosen, DS_LAUNCHER_SET="id=value;..." those values, DS_LAUNCHER_BIND=<n> action n waiting for a
- * key (DS_LAUNCHER_KEY=<Mac key code> then presses one), DS_LAUNCHER_ROWS=1 prints every row's choices; DS_LAUNCHER_APPLY=1 then writes the files as Play would (without starting the game). */
+ * key (DS_LAUNCHER_KEY=<Mac key code> then presses one), DS_LAUNCHER_ROWS=1 prints every row's choices; DS_LAUNCHER_APPLY=1 then writes the files as Play would (without starting the game).
+ * DS_LAUNCHER_PLAY_WINDOW=1 opens the window, presses Play through it (the lobby's or Edgegap's relay sheet included),
+ * prints the relay settings Play would start the game with, and exits. */
+/* Cut, Copy, Paste and Select All in the launcher's text boxes (a server's address, a token): Cocoa gives a text field
+ * those keys only through an Edit menu, and the app has none until the game sets its own */
+static void launcher_edit_menu(NSString *app)
+{
+    NSMenu *bar = [NSMenu new];
+    NSMenuItem *ai = [NSMenuItem new]; NSMenu *am = [NSMenu new]; ai.submenu = am; [bar addItem:ai];
+    [am addItemWithTitle:[@"Quit " stringByAppendingString:app] action:@selector(terminate:) keyEquivalent:@"q"];
+    NSMenuItem *ei = [NSMenuItem new]; NSMenu *em = [[NSMenu alloc] initWithTitle:@"Edit"]; ei.submenu = em; [bar addItem:ei];
+    [em addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    [em addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"Z"];
+    [em addItem:NSMenuItem.separatorItem];
+    [em addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [em addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [em addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [em addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    NSApp.mainMenu = bar;
+}
 int ds_launcher_run(const char *game_dir, const char *data_dir)
 {
     NSString *game = @(game_dir), *data = getenv("DS_LAUNCHER_HOME") ? @(getenv("DS_LAUNCHER_HOME")) : @(data_dir);
@@ -1087,6 +1271,12 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
     reg_load([data stringByAppendingPathComponent:@"registry.txt"]);
     for (NSString *rid in rows) values[rid] = read_value(rows[rid]);
     prepare_online();
+    if (getenv("DS_LAUNCHER_ROOMS")) {                                /* testing: Find a Game's list for the saved relay, printed */
+        NSString *e = nil; NSArray *rooms = rooms_fetch(relay_address(values[@"relay_server"]), build_id(), &e);
+        if (!rooms) printf("launcher: rooms: error: %s\n", e.UTF8String);
+        for (NSDictionary *r in rooms) printf("launcher: room %s %s/%s locked=%d %s\n", [r[@"code"] UTF8String], [r[@"players"] UTF8String], [r[@"max"] UTF8String], [r[@"locked"] intValue], [r[@"name"] UTF8String]);
+        printf("launcher: rooms: %lu\n", (unsigned long)rooms.count); fflush(stdout); exit(0);
+    }
     /* the key map now: the data folder's copy (the runtime reads it first), else the game folder's, else Classic */
     NSString *ovd = [data stringByAppendingPathComponent:@"game"];
     keys = read_kmp(find_ci(ovd, kmp_file)) ?: read_kmp(find_ci(game, kmp_file)) ?: [(layouts[@"classic"] ?: [NSMutableData dataWithLength:KMP_N]) mutableCopy];
@@ -1231,7 +1421,7 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
             NSString *bad = online_check(); if (bad) printf("launcher: %s\n", bad.UTF8String);
             NSString *why = nil; BOOL ok = !bad && save_all(data, kmp_file, &why);
             if (ok) relay_env(data);
-            for (NSString *n in @[@"R6_RELAY", @"R6_ROOM", @"R6_RELAY_CODE", @"R6_RELAY_NAME", @"R6_RELAY_BUILD", @"R6_RELAY_STATUS", @"R6_RELAY_LOCAL_PORT"])
+            for (NSString *n in @[@"R6_RELAY", @"R6_ROOM", @"R6_RELAY_CODE", @"R6_RELAY_NAME", @"R6_RELAY_BUILD", @"R6_RELAY_STATUS", @"R6_RELAY_LOCAL_PORT", @"R6_RELAY_PUBLIC", @"R6_RELAY_PASS"])
                 printf("launcher: %s=%s\n", n.UTF8String, getenv(n.UTF8String) ?: "(unset)");
             apply(); const char *f = getenv("DSR_FPSCAP"), *vs = getenv("DSR_VSYNC"), *wm = getenv("DS_WINDOW_MODE");
             printf("launcher: %s (controls %s; DSR_FPSCAP=%s DSR_VSYNC=%s DS_WINDOW_MODE=%s)\n", ok ? "saved" : why.UTF8String, layout_name().UTF8String,
@@ -1240,6 +1430,7 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
         return 0;
     }
 
+    launcher_edit_menu(@"Rainbow Six");
     NSWindow *w = [[NSWindow alloc] initWithContentRect:v.frame styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView
                                                 backing:NSBackingStoreBuffered defer:NO];
     w.releasedWhenClosed = NO;   /* ARC owns it: AppKit's default would release it again when the close button closes it (a crash on exit) */
@@ -1270,10 +1461,17 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
         static double lastT; if (getenv("DS_LAUNCHER_TIMING") && t - lastT >= 1) { fprintf(stderr, "fps: %.0f\n", frames_drawn / (t - lastT)); frames_drawn = 0; lastT = t; if (t > 6) [NSApp stopModal]; }
     }];
     [[NSRunLoop currentRunLoop] addTimer:anim forMode:NSRunLoopCommonModes];
+    if (getenv("DS_LAUNCHER_PLAY_WINDOW"))                     /* tests: Play pressed through this window (the relay sheet included) */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (v.onPlay) v.onPlay(); });
     [NSApp runModalForWindow:w];
     [anim invalidate];
     [w orderOut:nil];
     if (!result) return 0;
+    if (getenv("DS_LAUNCHER_PLAY_WINDOW")) {                   /* ... and what Play would start the game with, without starting it */
+        relay_env(data);
+        for (NSString *n in @[@"R6_RELAY", @"R6_ROOM", @"R6_RELAY_CODE"]) printf("launcher: %s=%s\n", n.UTF8String, getenv(n.UTF8String) ?: "(unset)");
+        exit(0);
+    }
     relay_env(data); apply();
     return 1;
 }

@@ -14,6 +14,12 @@ static int fails;
 int main(void)
 {
     @autoreleasepool {
+        {   /* CRASHLOG_PRIVATE: the servers the launcher gave the game (a relay, a lobby) never reach a report */
+            setenv("CRASHLOG_PRIVATE", "myrelay.example.net:2346\nmyrelay.example.net\nhttps://lobby.example.org\nlobby.example.org", 1);
+            NSString *t = crashlog_scrub(@"relay: can't reach the relay myrelay.example.net:2346\nlobby lobby.example.org said no\nMYRELAY.EXAMPLE.NET");
+            CHECK(![t.lowercaseString containsString:@"example.net"] && ![t containsString:@"example.org"] && [t containsString:@"(server)"]);
+            unsetenv("CRASHLOG_PRIVATE");
+        }
         /* invented values stand in for the player's: home, account, full name, computer name */
         NSString *t = crashlog_scrub_as(@"open /Users/mpatel/Games/X/game-files/a.dat by mpatel (Mira Patel) on Miras-MacBook-Pro.local / Miras-MacBook-Pro\n"
                                         "join 192.168.1.20:2300 and 10.0.0.7, local 127.0.0.1; drive /Volumes/Mira's Disk/Games/x; mail mira@example.com\n"

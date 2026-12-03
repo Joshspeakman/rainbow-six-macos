@@ -1,0 +1,18 @@
+{
+  "app": "rainbow-six-relay",
+  "version": "v1",
+  "image": "rainbow-six-relay",
+  "dockerfile": "recomp/relay/Dockerfile",
+  "context": "recomp/relay",
+  "port_name": "gameport",
+  "version_settings": {
+    "req_cpu": 256,
+    "req_memory": 512,
+    "ports": [{"port": 2346, "protocol": "TCP", "to_check": true, "tls_upgrade": false, "name": "gameport"}],
+    "max_duration": 720,
+    "restart_policy": "never",
+    "termination_grace_period_seconds": 10,
+    "time_to_deploy": 300,
+    "envs": [{"key": "EDGEGAP_IDLE_MINUTES", "value": "10", "is_hidden": false}]
+  }
+}
