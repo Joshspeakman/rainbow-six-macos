@@ -15,7 +15,7 @@
 // far shots flashing, a portrait (the box's operative, else the menu's) in a teal sight's frame with a scan sweeping
 // down it, the menus' teal brackets on translucent panels. The still part is drawn once into a picture and again only
 // when what it shows changes; the glows are sprites drawn once; the timer runs in the modal loop's mode: 60 fps.
-// Art: <data>/art (tools/r6_art.py at install: intro-<n>.jpg, the movies' frames; store-portrait.jpg, store-shot-<n>.jpg,
+// Art: <data>/art (tools/r6_art.py at install: intro-<n>.jpg, the movies' frames; store-portrait.jpg, gog-shot-<n>.jpg,
 // GOG's box and screenshots), else Contents/Resources/art. DS_LAUNCHER_TIME=<s> (the clock), DS_LAUNCHER_ART=<folder>,
 // DS_LAUNCHER_TIMING=1 and DS_LAUNCHER_HOME=<folder> (the settings and art from there, not the data folder) for tests.
 #import <AppKit/AppKit.h>
@@ -1044,6 +1044,13 @@ static NSImage *key_title(NSImage *src)
     NSImage *img = [[NSImage alloc] initWithCGImage:out size:NSMakeSize(w, h)]; CGImageRelease(out); return img;
 }
 static NSString *const KEY_ART_URL = @"https://images.gog-statics.com/eeef55fbde07676b7c9570b0fad4ba38a9a41c17b9575d5b24c69d503c87affa.png";   /* GOG's key art */
+/* the backdrop's GOG screenshots (tools/r6_art.py's SHOTS, in order: gog-shot-<n>.jpg), as uploaded (640x480, 711x533),
+ * and how much of each, from the top, is the picture (below it, the game's panel) */
+static const struct { const char *hash; double keep; } SHOTS[] = {
+    {"ad48697f06dde92ae9460923c170c966cd74bbf6ffeae3eecd96953c48b5ae02", 0.75},  {"8a378c212673c8464eb5fea499d0831ea74ca53518980c2a9c8106ad4750d173", 1.0},
+    {"19e0495560ca3aeb6e1df014c26023a834c6e5063c144f12e30a66d5c72132ab", 0.825}, {"4a6cc7d59a2b50989c58252fdf971b0bf8ddc3a2cf23ba8e3b0421ba5c2d2385", 0.825},
+    {"c0dd87ab65d7ba3cfa32acabd2192f6cc48fd96f462175c450567e1bd517f4d9", 0.825}, {"241253fa6b0722cc8e28bd6b32380ad8fb5fe6ff38b8237d9817e7d370258cc1", 0.75}};
+enum { SHOT_N = sizeof SHOTS / sizeof SHOTS[0] };
 static BOOL save_all(NSString *data, NSString *kmpName, NSString **why)
 {
     NSString *regPath = [data stringByAppendingPathComponent:@"registry.txt"]; NSError *err = nil;
@@ -1127,12 +1134,45 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
             for (NSString *dd in dirs) { NSImage *i = [[NSImage alloc] initWithContentsOfFile:[dd stringByAppendingPathComponent:name]]; if (i.size.width > 16) return i; }
             return nil;
         };
-        NSMutableArray *own = [NSMutableArray array], *store = [NSMutableArray array], *sc = [NSMutableArray array];
+        NSMutableArray *own = [NSMutableArray array];
         for (int k = 1; k <= 12; k++) { NSImage *i = pic([NSString stringWithFormat:@"intro-%d.jpg", k]); if (i) [own addObject:i]; }
-        for (int k = 1; k <= 6; k++) { NSImage *i = pic([NSString stringWithFormat:@"store-shot-%d.jpg", k]); if (i) [store addObject:i]; }
         if (menu) [own insertObject:menu atIndex:MIN(own.count, (NSUInteger)2)];
-        for (NSUInteger k = 0; k < MAX(own.count, store.count); k++) { if (k < own.count) [sc addObject:own[k]]; if (k < store.count) [sc addObject:store[k]]; }
-        v.scenes = sc;
+        NSArray<NSImage *> *(^shots)(void) = ^NSArray<NSImage *> *(void) {   /* GOG's screenshots as uploaded (gog-shot-<n>.jpg), the game's panel cut off */
+            NSMutableArray *got = [NSMutableArray array];
+            for (int k = 0; k < SHOT_N; k++) {
+                NSImage *i = pic([NSString stringWithFormat:@"gog-shot-%d.jpg", k + 1]); CGImageRef cg = [i CGImageForProposedRect:NULL context:nil hints:nil]; if (!cg) continue;
+                CGImageRef top = CGImageCreateWithImageInRect(cg, CGRectMake(0, 0, CGImageGetWidth(cg), floor(CGImageGetHeight(cg) * SHOTS[k].keep))); if (!top) continue;
+                [got addObject:[[NSImage alloc] initWithCGImage:top size:NSMakeSize(CGImageGetWidth(top), CGImageGetHeight(top))]]; CGImageRelease(top);
+            }
+            if (!got.count) for (int k = 1; k <= 6; k++) { NSImage *i = pic([NSString stringWithFormat:@"store-shot-%d.jpg", k]); if (i) [got addObject:i]; }   /* (an older install's) */
+            return got;
+        };
+        NSArray *(^mix)(NSArray *) = ^NSArray *(NSArray *store) {
+            NSMutableArray *sc = [NSMutableArray array];
+            for (NSUInteger k = 0; k < MAX(own.count, store.count); k++) { if (k < own.count) [sc addObject:own[k]]; if (k < store.count) [sc addObject:store[k]]; }
+            return sc;
+        };
+        v.scenes = mix(shots());
+        {   /* shots not there yet (an older install): fetched once into the art folder, in the backdrop as they arrive */
+            NSMutableArray<NSNumber *> *missing = [NSMutableArray array];
+            for (int k = 0; k < SHOT_N; k++) if (!pic([NSString stringWithFormat:@"gog-shot-%d.jpg", k + 1])) [missing addObject:@(k)];
+            if (missing.count && !getenv("DS_LAUNCHER_OFFLINE") && !getenv("DS_NO_DOWNLOADS")) {
+                dispatch_group_t all = dispatch_group_create(); __weak DSLaunchView *wv = v;
+                for (NSNumber *k in missing) {
+                    dispatch_group_enter(all);
+                    NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"https://images.gog-statics.com/%s.jpg", SHOTS[k.intValue].hash]];
+                    [[NSURLSession.sharedSession dataTaskWithURL:u completionHandler:^(NSData *d, NSURLResponse *r, NSError *err) {
+                        if (!err && [(NSHTTPURLResponse *)r statusCode] == 200 && d.length > 15000 && [NSBitmapImageRep imageRepWithData:d].pixelsWide >= 600) {
+                            [NSFileManager.defaultManager createDirectoryAtPath:artHome withIntermediateDirectories:YES attributes:nil error:nil];
+                            [d writeToFile:[artHome stringByAppendingPathComponent:[NSString stringWithFormat:@"gog-shot-%d.jpg", k.intValue + 1]] atomically:YES];
+                        }
+                        dispatch_group_leave(all);
+                    }] resume];
+                }
+                if (shot) { dispatch_group_wait(all, dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC)); v.scenes = mix(shots()); }
+                else dispatch_group_notify(all, dispatch_get_main_queue(), ^{ DSLaunchView *sv = wv; if (sv) sv.scenes = mix(shots()); });
+            }
+        }
         NSImage *box = pic(@"store-portrait.jpg");
         if (box) { v.portrait = box; v.portraitFx = 0.55; v.portraitFy = 1.0; v.portraitZ = 1.48; }   /* the box's operative (its title cut off above) */
         else { v.portrait = menu ?: v.art; v.portraitFx = 0.92; v.portraitFy = 0.4; v.portraitZ = 1.0; }   /* the menu's operative in his balaclava */

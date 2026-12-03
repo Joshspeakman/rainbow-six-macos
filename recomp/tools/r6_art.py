@@ -7,7 +7,9 @@ From the copy, with ffmpeg when it is installed: frames of the game's own Smacke
 ending), blown up and sharpened for the window: intro-<n>.jpg, the backdrop's slides. The window itself reads the main
 menu's pictures (data/bitmap/*.RSB) and keys the title out of mm_bg.RSB.
 From GOG (Tom Clancy's Rainbow Six, product 1207658752): store-portrait.jpg (the box), store-hero.jpg (the store
-page's background), store-key.png (the key art: the window's portrait and title) and store-shot-<n>.jpg (its screenshots).
+page's background), store-key.png (the key art: the window's portrait and title) and gog-shot-<n>.jpg (six of its
+screenshots as uploaded, 640x480 or 711x533: the window cuts the game's panel off their bottoms; the store's own
+1600-wide copies are blown up and cropped from these, so they're softer).
 A file that is there already is kept. Nothing from the game is stored in the project: this runs on the player's Mac.
 """
 import json, os, shutil, subprocess, sys, urllib.request
@@ -15,6 +17,9 @@ import json, os, shutil, subprocess, sys, urllib.request
 MOVIES = [('intro.smk', (0.12, 0.30, 0.48, 0.66, 0.84)), ('EndSplsh.smk', (0.25, 0.55))]
 GOG = 'https://api.gog.com/v2/games/1207658752'
 KEY_ART = 'https://images.gog-statics.com/eeef55fbde07676b7c9570b0fad4ba38a9a41c17b9575d5b24c69d503c87affa.png'   # the key art (1600x740)
+SHOTS = ['ad48697f06dde92ae9460923c170c966cd74bbf6ffeae3eecd96953c48b5ae02', '8a378c212673c8464eb5fea499d0831ea74ca53518980c2a9c8106ad4750d173',
+         '19e0495560ca3aeb6e1df014c26023a834c6e5063c144f12e30a66d5c72132ab', '4a6cc7d59a2b50989c58252fdf971b0bf8ddc3a2cf23ba8e3b0421ba5c2d2385',
+         'c0dd87ab65d7ba3cfa32acabd2192f6cc48fd96f462175c450567e1bd517f4d9', '241253fa6b0722cc8e28bd6b32380ad8fb5fe6ff38b8237d9817e7d370258cc1']   # (r6_launcher.m's SHOTS, in order)
 
 
 def find_ci(folder, *parts):
@@ -51,13 +56,11 @@ def fetch(url):
 
 def store(art):
     try: d = json.loads(fetch(GOG))
-    except Exception: return
+    except Exception: d = {}                                   # (the key art and the shots have their own addresses)
     links = d.get('_links', {})
     want = {'store-portrait.jpg': (links.get('boxArtImage') or {}).get('href'), 'store-hero.jpg': (links.get('backgroundImage') or {}).get('href')}
     want['store-key.png'] = KEY_ART
-    for k, s in enumerate(d.get('_embedded', {}).get('screenshots', [])[:6]):
-        href = ((s.get('_links') or {}).get('self') or {}).get('href', '')
-        if href: want['store-shot-%d.jpg' % (k + 1)] = href.replace('{formatter}', '1600')
+    for k, h in enumerate(SHOTS): want['gog-shot-%d.jpg' % (k + 1)] = 'https://images.gog-statics.com/%s.jpg' % h
     for name, url in want.items():
         out = os.path.join(art, name)
         if not url or os.path.exists(out): continue
